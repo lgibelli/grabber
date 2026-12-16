@@ -6,11 +6,15 @@ All notable changes to this project are documented here. The format is based on
 
 ## Unreleased
 
+## [0.1.1] - 2026-12-16
+
 ### Added
 - Subtitles can be saved inside the video, as an SRT file, as a VTT file, or both inside the video
   and as an SRT file. Inside the video no longer leaves subtitle files next to it.
 
 ### Changed
+- A new icon: a download arrow with a play button, white and mint on charcoal. It's in
+  the window's title bar too.
 - A look closer to the platform's own apps: its system font (SF Pro on macOS, Segoe UI on
   Windows), white buttons with a thin border, a blue default button, a segmented Video/Audio
   switch and pop-up menus with chevrons.
@@ -38,4 +42,5 @@ All notable changes to this project are documented here. The format is based on
 - A searchable list of the supported sites.
 - Grabber updates itself: once a day, or with Check now, from signed releases.
 
+[0.1.1]: https://github.com/lgibelli/grabber/releases/tag/v0.1.1
 [0.1.0]: https://github.com/lgibelli/grabber/releases/tag/v0.1.0
