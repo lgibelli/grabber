@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## Unreleased
 
+## [0.1.2] - 2026-12-17
+
+### Fixed
+- Checking for updates asked GitHub for a wrong address and always failed ("http status 404"),
+  so 0.1.0 and 0.1.1 can't update themselves: download this version once from the releases
+  page. From this version on, Grabber updates itself.
+
 ## [0.1.1] - 2026-12-16
 
 ### Added
@@ -42,5 +49,6 @@ All notable changes to this project are documented here. The format is based on
 - A searchable list of the supported sites.
 - Grabber updates itself: once a day, or with Check now, from signed releases.
 
+[0.1.2]: https://github.com/lgibelli/grabber/releases/tag/v0.1.2
 [0.1.1]: https://github.com/lgibelli/grabber/releases/tag/v0.1.1
 [0.1.0]: https://github.com/lgibelli/grabber/releases/tag/v0.1.0
