@@ -43,7 +43,8 @@ const PUBLIC_KEY: &str = match option_env!("GRABBER_UPDATER_PUBKEY") {
 pub fn feed_url() -> String {
     match option_env!("GRABBER_UPDATE_FEED") {
         Some(url) => url.to_string(),
-        None => format!("{}/releases/latest/download/latest.json", releases_page()),
+        // releases_page() ends in /releases already.
+        None => format!("{}/latest/download/latest.json", releases_page()),
     }
 }
 
@@ -192,11 +193,15 @@ pub struct Update {
 /// Ask the feed whether there's a newer version for this installation.
 pub fn check() -> Result<Option<Update>, String> {
     let installation = installation()?;
-    let json = crate::util::http().get(&feed_url())
+    select(&fetch_feed()?, installation, current_version(), env::consts::OS, env::consts::ARCH)
+}
+
+fn fetch_feed() -> Result<String, String> {
+    crate::util::http()
+        .get(&feed_url())
         .call()
         .and_then(|mut r| r.body_mut().with_config().limit(1024 * 1024).read_to_string())
-        .map_err(|e| format!("Couldn't reach the update feed: {e}"))?;
-    select(&json, installation, current_version(), env::consts::OS, env::consts::ARCH)
+        .map_err(|e| format!("Couldn't reach the update feed: {e}"))
 }
 
 fn parse_version(v: &str) -> Result<semver::Version, String> {
@@ -549,6 +554,59 @@ mod tests {
         let err = verify(&tampered, TEST_SIGNATURE, TEST_PUBKEY).unwrap_err();
         assert!(err.contains("isn't signed with Grabber's key"), "{err}");
         assert!(verify(TEST_SIGNED, "not base64!", TEST_PUBKEY).is_err());
+    }
+
+    /// 0.1.0 and 0.1.1 asked for …/releases/releases/latest/…, a 404, and
+    /// so never saw an update.
+    #[test]
+    fn asks_github_for_the_latest_release_feed() {
+        assert_eq!(feed_url(), "https://github.com/lgibelli/grabber/releases/latest/download/latest.json");
+        assert_eq!(releases_page(), "https://github.com/lgibelli/grabber/releases");
+    }
+
+    /// The whole check against the published release, through the app's own
+    /// HTTP client and GitHub's redirects: the feed, this Mac's entry, the
+    /// download, its signature with the key built in. Needs the network:
+    /// cargo test live_feed -- --ignored
+    #[test]
+    #[ignore]
+    fn the_live_feed_offers_a_verified_update() {
+        let json = fetch_feed().unwrap();
+        for kind in [Installer::MacApp, Installer::Nsis, Installer::Msi, Installer::AppImage, Installer::Deb] {
+            let (os, arch) = match kind {
+                Installer::MacApp => ("macos", "aarch64"),
+                Installer::Nsis | Installer::Msi => ("windows", "x86_64"),
+                Installer::AppImage | Installer::Deb => ("linux", "x86_64"),
+            };
+            let installation = Installation { kind, path: PathBuf::from("/nowhere") };
+            let update = select(&json, installation, "0.0.1", os, arch).unwrap().unwrap_or_else(|| panic!("{kind:?}: no update"));
+            if kind == Installer::MacApp {
+                let bytes = download(&update.url, &|_, _| {}).unwrap();
+                let trusted = verify(&bytes, &update.signature, PUBLIC_KEY).unwrap();
+                check_signed_name(&trusted, &update.url, &update.version).unwrap();
+                println!("{kind:?}: {} from {}, {} bytes, signature good", update.version, update.url, bytes.len());
+            }
+        }
+
+        // And installed, on a Mac: over a stand-in for an installed copy, the
+        // result a validly signed app of the new version.
+        #[cfg(target_os = "macos")]
+        {
+            let root = env::temp_dir().join(format!("grabber-live-install-{}", std::process::id()));
+            let app = root.join("Grabber.app");
+            fs::create_dir_all(app.join("Contents")).unwrap();
+            fs::write(app.join("Contents/Info.plist"), "the old copy").unwrap();
+            let installation = Installation { kind: Installer::MacApp, path: app.clone() };
+            let update = select(&json, installation, "0.0.1", "macos", "aarch64").unwrap().unwrap();
+            let relaunch = download_and_install(&update, &|_, _| {}).unwrap();
+            assert!(matches!(&relaunch, Relaunch::OpenApp(p) if *p == app), "{relaunch:?}");
+            let plist = fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+            assert!(plist.contains(&format!("<string>{}</string>", update.version)), "not the new version");
+            let signed = std::process::Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(&app).status().unwrap();
+            assert!(signed.success(), "the installed app's signature is broken");
+            println!("installed {} at {}: signature intact", update.version, app.display());
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]
