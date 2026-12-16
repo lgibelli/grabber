@@ -223,8 +223,9 @@ pub(crate) fn select(json: &str, installation: Installation, current: &str, os: 
 }
 
 /// Check `data` against a signature, both in the updater's format: base64 of
-/// minisign's own text files.
-pub fn verify(data: &[u8], signature_b64: &str, public_key_b64: &str) -> Result<(), String> {
+/// minisign's own text files. Returns the signature's trusted comment, which
+/// the signature covers too.
+pub fn verify(data: &[u8], signature_b64: &str, public_key_b64: &str) -> Result<String, String> {
     let text = |b64: &str, what: &str| {
         base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
@@ -238,7 +239,23 @@ pub fn verify(data: &[u8], signature_b64: &str, public_key_b64: &str) -> Result<
         .map_err(|e| format!("The update's signature is invalid: {e}"))?;
     // Legacy (not prehashed) signatures too, as Tauri's updater accepts.
     key.verify(data, &signature, true)
-        .map_err(|_| "The update isn't signed with Grabber's key, so it wasn't installed.".to_string())
+        .map_err(|_| "The update isn't signed with Grabber's key, so it wasn't installed.".to_string())?;
+    Ok(signature.trusted_comment().to_string())
+}
+
+/// The feed's version isn't signed, but the file's name is: the signature's
+/// trusted comment names the file it was made for ("timestamp:…\tfile:
+/// grabber_0.2.0_x64-setup.exe"), version included. So an old, genuinely
+/// signed release offered as a new version is refused, not installed over a
+/// newer one.
+pub(crate) fn check_signed_name(trusted_comment: &str, url: &str, version: &str) -> Result<(), String> {
+    let signed = trusted_comment.split('\t').find_map(|f| f.strip_prefix("file:")).unwrap_or_default();
+    if signed.is_empty() || signed != file_name(url) || !signed.contains(&format!("_{version}_")) {
+        return Err(format!(
+            "The update's signature is for “{signed}”, not for version {version}, so it wasn't installed."
+        ));
+    }
+    Ok(())
 }
 
 /// What starts the new version once the old one has quit.
@@ -276,7 +293,8 @@ impl Relaunch {
 /// installed while running. Returns what to start after quitting.
 pub fn download_and_install(update: &Update, progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> Result<Relaunch, String> {
     let bytes = download(&update.url, progress)?;
-    verify(&bytes, &update.signature, PUBLIC_KEY)?;
+    let trusted_comment = verify(&bytes, &update.signature, PUBLIC_KEY)?;
+    check_signed_name(&trusted_comment, &update.url, &update.version)?;
     install(&update.installation, &file_name(&update.url), &bytes)
 }
 
@@ -315,12 +333,12 @@ pub(crate) fn install(installation: &Installation, file_name: &str, bytes: &[u8]
             Ok(Relaunch::OpenApp(installation.path.clone()))
         }
         Installer::Nsis => {
-            let setup = save_to_temp(file_name, bytes)?;
+            let setup = save_privately(file_name, bytes)?;
             // The installer's passive mode, then it starts the app again (/R).
             Ok(Relaunch::Installer { program: setup, args: vec!["/P".into(), "/R".into()] })
         }
         Installer::Msi => {
-            let msi = save_to_temp(file_name, bytes)?;
+            let msi = save_privately(file_name, bytes)?;
             // msiexec has no "start it afterwards" for this package: PowerShell
             // waits for it, then starts the app.
             let quote = |p: &Path| p.display().to_string().replace('\'', "''");
@@ -340,7 +358,7 @@ pub(crate) fn install(installation: &Installation, file_name: &str, bytes: &[u8]
             Ok(Relaunch::Exec(installation.path.clone()))
         }
         Installer::Deb => {
-            let deb = save_to_temp(file_name, bytes)?;
+            let deb = save_privately(file_name, bytes)?;
             let status = Command::new("pkexec")
                 .arg("dpkg")
                 .arg("-i")
@@ -356,11 +374,40 @@ pub(crate) fn install(installation: &Installation, file_name: &str, bytes: &[u8]
     }
 }
 
-fn save_to_temp(file_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let dir = env::temp_dir().join("grabber-update");
-    fs::create_dir_all(&dir).map_err(|e| format!("Can't save the update: {e}"))?;
+/// A folder of our own, made fresh: it fails if anything is already there,
+/// and on Unix only this user may enter it.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    // Windows: the user's own data folder is private to them already.
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new().create(dir)
+    }
+}
+
+/// The verified update, saved where only this user can write: a fresh folder
+/// in Grabber's data folder, not the shared temporary folder, where someone
+/// else could swap the file before the installer, which may run as
+/// administrator (the .deb's pkexec, the .msi), opens it.
+fn save_privately(file_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let fail = |e: std::io::Error| format!("Can't save the update: {e}");
+    let data = crate::tools::data_dir();
+    fs::create_dir_all(&data).map_err(fail)?;
+    let dir = data.join("update");
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e)),
+    }
+    create_private_dir(&dir).map_err(fail)?;
     let path = dir.join(file_name.replace(['/', '\\'], "_"));
-    fs::write(&path, bytes).map_err(|e| format!("Can't save the update: {e}"))?;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(fail)?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(fail)?;
     Ok(path)
 }
 
@@ -393,7 +440,7 @@ pub(crate) fn install_app_bundle(app: &Path, tar_gz: &[u8]) -> Result<(), String
         )
     };
     let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(cant_write)?;
+    create_private_dir(&stage).map_err(cant_write)?;
     let cleanup = |stage: &Path| {
         let _ = fs::remove_dir_all(stage);
     };
@@ -495,12 +542,47 @@ mod tests {
 
     #[test]
     fn accepts_only_what_the_key_signed() {
-        verify(TEST_SIGNED, TEST_SIGNATURE, TEST_PUBKEY).unwrap();
+        let trusted = verify(TEST_SIGNED, TEST_SIGNATURE, TEST_PUBKEY).unwrap();
+        assert!(trusted.contains("file:signed.txt"), "{trusted}");
         let mut tampered = TEST_SIGNED.to_vec();
         tampered[0] ^= 1;
         let err = verify(&tampered, TEST_SIGNATURE, TEST_PUBKEY).unwrap_err();
         assert!(err.contains("isn't signed with Grabber's key"), "{err}");
         assert!(verify(TEST_SIGNED, "not base64!", TEST_PUBKEY).is_err());
+    }
+
+    #[test]
+    fn refuses_an_old_release_offered_as_a_new_version() {
+        let comment = "timestamp:1797451607\tfile:grabber_0.1.0_x64-setup.exe";
+        let url = |name: &str| format!("https://github.com/lgibelli/grabber/releases/download/v0.2.0/{name}");
+        check_signed_name(comment, &url("grabber_0.1.0_x64-setup.exe"), "0.1.0").unwrap();
+        // The feed says 0.2.0 but points at 0.1.0's file, signature and all.
+        assert!(check_signed_name(comment, &url("grabber_0.1.0_x64-setup.exe"), "0.2.0").is_err());
+        // Or renamed it.
+        assert!(check_signed_name(comment, &url("grabber_0.2.0_x64-setup.exe"), "0.2.0").is_err());
+        // A signature without the file's name.
+        assert!(check_signed_name("timestamp:1797451607", &url("grabber_0.1.0_x64-setup.exe"), "0.1.0").is_err());
+        // 0.1.0 isn't 0.1.0-beta's or 10.1.0's.
+        let beta = "timestamp:1\tfile:grabber_0.1.0-beta_x64-setup.exe";
+        assert!(check_signed_name(beta, &url("grabber_0.1.0-beta_x64-setup.exe"), "0.1.0").is_err());
+    }
+
+    #[test]
+    fn saves_the_update_in_a_private_folder() {
+        let path = save_privately("grabber_9.9.9_amd64.deb", b"deb").unwrap();
+        assert!(path.starts_with(crate::tools::data_dir()));
+        assert!(!path.starts_with(env::temp_dir()));
+        assert_eq!(fs::read(&path).unwrap(), b"deb");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path.parent().unwrap()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // Made fresh each time.
+        let again = save_privately("grabber_9.9.9_amd64.deb", b"deb2").unwrap();
+        assert_eq!(fs::read(&again).unwrap(), b"deb2");
+        fs::remove_dir_all(again.parent().unwrap()).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -558,7 +640,8 @@ mod tests {
         for (kind, os, arch) in cases {
             let update = select(&feed, at(kind), "0.0.1", os, arch).unwrap().expect("an update");
             let file = dir.join(file_name(&update.url));
-            verify(&fs::read(&file).unwrap(), &update.signature, &key).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            let trusted = verify(&fs::read(&file).unwrap(), &update.signature, &key).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            check_signed_name(&trusted, &update.url, &update.version).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
         }
     }
 

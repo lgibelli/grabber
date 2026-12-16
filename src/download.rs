@@ -3,7 +3,7 @@
 use crate::util;
 use eframe::egui;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,6 +73,8 @@ pub struct Job {
     pub thumbnail: Option<String>,
     pub args: Vec<String>,
     pub ytdlp: PathBuf,
+    /// Where the files go: only files reported inside it count (handle_line).
+    pub output_dir: PathBuf,
     pub state: Arc<Mutex<JobState>>,
     pid: Arc<Mutex<Option<u32>>>,
     cancelled: Arc<AtomicBool>,
@@ -81,7 +83,7 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn new(id: u64, title: String, url: String, thumbnail: Option<String>, args: Vec<String>, ytdlp: PathBuf) -> Self {
+    pub fn new(id: u64, title: String, url: String, thumbnail: Option<String>, args: Vec<String>, ytdlp: PathBuf, output_dir: PathBuf) -> Self {
         Self {
             id,
             title,
@@ -89,6 +91,7 @@ impl Job {
             thumbnail,
             args,
             ytdlp,
+            output_dir,
             state: Arc::new(Mutex::new(JobState::new())),
             pid: Arc::new(Mutex::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -142,14 +145,15 @@ impl Job {
         self.started = true;
         self.state.lock().unwrap().status = Status::Starting;
         let (state, pid, cancelled) = (self.state.clone(), self.pid.clone(), self.cancelled.clone());
-        let (ytdlp, args) = (self.ytdlp.clone(), self.args.clone());
-        thread::spawn(move || run(ytdlp, args, state, pid, cancelled, ctx));
+        let (ytdlp, args, output_dir) = (self.ytdlp.clone(), self.args.clone(), self.output_dir.clone());
+        thread::spawn(move || run(ytdlp, args, output_dir, state, pid, cancelled, ctx));
     }
 }
 
 fn run(
     ytdlp: PathBuf,
     args: Vec<String>,
+    output_dir: PathBuf,
     state: Arc<Mutex<JobState>>,
     pid: Arc<Mutex<Option<u32>>>,
     cancelled: Arc<AtomicBool>,
@@ -181,12 +185,13 @@ fn run(
     let stderr = child.stderr.take().expect("stderr is piped");
     let err_state = state.clone();
     let err_ctx = ctx.clone();
+    let err_dir = output_dir.clone();
     let err_thread = thread::spawn(move || {
         for line in lines(stderr) {
             let mut s = err_state.lock().unwrap();
             if line.starts_with("@@") {
                 // In --print mode yt-dlp sends some progress lines to stderr.
-                handle_line(&mut s, &line);
+                handle_line(&mut s, &line, &err_dir);
             } else {
                 if let Some(e) = line.trim().strip_prefix("ERROR:") {
                     s.errors.push(e.trim().to_string());
@@ -200,7 +205,7 @@ fn run(
 
     let stdout = child.stdout.take().expect("stdout is piped");
     for line in lines(stdout) {
-        handle_line(&mut state.lock().unwrap(), &line);
+        handle_line(&mut state.lock().unwrap(), &line, &output_dir);
         ctx.request_repaint();
     }
     let _ = err_thread.join();
@@ -237,7 +242,25 @@ fn field<T: std::str::FromStr>(s: &str) -> Option<T> {
     if s == "NA" || s == "None" { None } else { s.parse().ok() }
 }
 
-pub(crate) fn handle_line(s: &mut JobState, line: &str) {
+/// A file yt-dlp reports having saved. Its output also carries what sites
+/// send (titles, messages), which could fake a report: only a regular file
+/// inside the download folder counts, and a network path (\\server\share) isn't
+/// even looked at unless the download folder is one.
+fn is_saved_file(output_dir: &Path, path: &Path) -> bool {
+    let is_network = |p: &Path| {
+        let s = p.to_string_lossy();
+        s.starts_with("\\\\") || s.starts_with("//")
+    };
+    if is_network(path) && !is_network(output_dir) {
+        return false;
+    }
+    match (output_dir.canonicalize(), path.canonicalize()) {
+        (Ok(dir), Ok(file)) => file.starts_with(dir) && file.is_file(),
+        _ => false,
+    }
+}
+
+pub(crate) fn handle_line(s: &mut JobState, line: &str, output_dir: &Path) {
     if let Some(rest) = line.strip_prefix("@@P|") {
         let f: Vec<&str> = rest.splitn(12, '|').collect();
         if f.len() < 12 {
@@ -266,7 +289,8 @@ pub(crate) fn handle_line(s: &mut JobState, line: &str) {
             "NA" | "" => None,
             _ => Some("video"),
         };
-        p.item_title = Some(f[11].to_string()).filter(|t| !t.is_empty() && t != "NA");
+        // JSON-encoded (%(…)j), so a title can't break the line in two.
+        p.item_title = serde_json::from_str::<String>(f[11]).ok().filter(|t| !t.is_empty());
         if f[0] == "downloading" {
             s.status = Status::Downloading;
         }
@@ -277,7 +301,7 @@ pub(crate) fn handle_line(s: &mut JobState, line: &str) {
         }
     } else if let Some(path) = line.strip_prefix("@@F|") {
         let path = PathBuf::from(path);
-        if !s.files.contains(&path) {
+        if is_saved_file(output_dir, &path) && !s.files.contains(&path) {
             s.files.push(path);
         }
     } else if !line.trim().is_empty() {
@@ -324,24 +348,54 @@ mod tests {
 
     #[test]
     fn parses_progress_postprocess_and_file_lines() {
+        let dir = std::env::temp_dir().join(format!("grabber-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let mut s = JobState::new();
-        handle_line(&mut s, "@@P|downloading|1024|4096|NA|2048.5|3|NA|NA|2|5|avc1.64|My | Title");
+        handle_line(&mut s, "@@P|downloading|1024|4096|NA|2048.5|3|NA|NA|2|5|avc1.64|\"My | Title\"", &dir);
         assert_eq!(s.status, Status::Downloading);
         assert_eq!(s.progress.fraction, Some(0.25));
         assert_eq!(s.progress.item, Some((2, 5)));
         assert_eq!(s.progress.stream, Some("video"));
         assert_eq!(s.progress.item_title.as_deref(), Some("My | Title"));
 
-        // HLS: no byte totals, only fragments.
-        handle_line(&mut s, "@@P|downloading|500|NA|NA|NA|NA|3|12|NA|NA|none|T");
+        // HLS: no byte totals, only fragments; no title.
+        handle_line(&mut s, "@@P|downloading|500|NA|NA|NA|NA|3|12|NA|NA|none|NA", &dir);
         assert_eq!(s.progress.fraction, Some(0.25));
         assert_eq!(s.progress.stream, Some("audio"));
+        assert_eq!(s.progress.item_title, None);
 
-        handle_line(&mut s, "@@PP|started|Merger");
+        handle_line(&mut s, "@@PP|started|Merger", &dir);
         assert_eq!(s.status, Status::Processing("Merging video and audio…".into()));
-        handle_line(&mut s, "@@F|/tmp/out [x].mp4");
-        handle_line(&mut s, "@@F|/tmp/out [x].mp4");
-        assert_eq!(s.files, vec![PathBuf::from("/tmp/out [x].mp4")]);
+        let saved = dir.join("out [x].mp4");
+        std::fs::write(&saved, b"video").unwrap();
+        let line = format!("@@F|{}", saved.display());
+        handle_line(&mut s, &line, &dir);
+        handle_line(&mut s, &line, &dir);
+        assert_eq!(s.files, vec![saved.clone()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A site's title or message can put a line of its own in yt-dlp's
+    /// output: one claiming a saved file elsewhere is ignored.
+    #[test]
+    fn ignores_files_reported_outside_the_download_folder() {
+        let dir = std::env::temp_dir().join(format!("grabber-forged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = std::env::temp_dir().join(format!("grabber-outside-{}.exe", std::process::id()));
+        std::fs::write(&outside, b"x").unwrap();
+        let mut s = JobState::new();
+        for forged in [
+            format!("@@F|{}", outside.display()),
+            format!("@@F|{}", dir.join("missing.mp4").display()),
+            format!("@@F|{}", dir.join("../").join(outside.file_name().unwrap()).display()),
+            "@@F|\\\\attacker.example\\share\\run.exe".to_string(),
+            "@@F|//attacker.example/share/run.exe".to_string(),
+        ] {
+            handle_line(&mut s, &forged, &dir);
+        }
+        assert!(s.files.is_empty(), "{:?}", s.files);
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Real download through the same code path as the GUI. Needs network,
@@ -362,7 +416,7 @@ mod tests {
         let args = download_args(url, &opts, &tools, None, PlaylistChoice::Auto);
         println!("{}", crate::command::preview(&args));
 
-        let mut job = Job::new(1, url.into(), url.into(), None, args, ytdlp);
+        let mut job = Job::new(1, url.into(), url.into(), None, args, ytdlp, dir.clone());
         job.start(egui::Context::default());
         let started = std::time::Instant::now();
         while !job.is_finished() {
@@ -395,7 +449,7 @@ mod tests {
         let opts = Settings { output_dir: dir.clone(), rate_limit: "50K".into(), ..Settings::default() };
         let url = "https://download.samplelib.com/mp4/sample-30s.mp4";
         let args = download_args(url, &opts, &tools, None, PlaylistChoice::Auto);
-        let mut job = Job::new(1, url.into(), url.into(), None, args, tools.ytdlp.clone().unwrap());
+        let mut job = Job::new(1, url.into(), url.into(), None, args, tools.ytdlp.clone().unwrap(), dir.clone());
         job.start(egui::Context::default());
         let started = std::time::Instant::now();
         while job.snapshot().status != Status::Downloading {

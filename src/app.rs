@@ -611,7 +611,8 @@ impl GrabberApp {
         let Some(ytdlp) = self.tools.ytdlp.clone() else { return };
         let args = command::download_args(&url, &self.settings, &self.tools, exact.as_ref(), playlist);
         self.next_id += 1;
-        self.jobs.insert(0, Job::new(self.next_id, title, url, thumbnail, args, ytdlp));
+        let output_dir = self.settings.output_dir.clone();
+        self.jobs.insert(0, Job::new(self.next_id, title, url, thumbnail, args, ytdlp, output_dir));
     }
 
     fn enqueue_from_input(&mut self) {
@@ -1832,7 +1833,7 @@ mod ui_snapshots {
     }
 
     fn fake_job(id: u64, title: &str, setup: impl FnOnce(&mut JobState)) -> Job {
-        let mut job = Job::new(id, title.into(), format!("https://example.com/{id}"), None, vec![], "/nonexistent/yt-dlp".into());
+        let mut job = Job::new(id, title.into(), format!("https://example.com/{id}"), None, vec![], "/nonexistent/yt-dlp".into(), "/Users/you/Downloads".into());
         setup(&mut job.state.lock().unwrap());
         job.notified = true;
         job

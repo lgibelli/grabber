@@ -8,7 +8,7 @@
 use crate::settings::{Container, Mode, Settings};
 use crate::tools::Tools;
 
-pub const PROGRESS_TEMPLATE: &str = "download:@@P|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.playlist_index)s|%(info.n_entries)s|%(info.vcodec)s|%(info.title)s";
+pub const PROGRESS_TEMPLATE: &str = "download:@@P|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.playlist_index)s|%(info.n_entries)s|%(info.vcodec)s|%(info.title)j";
 pub const POSTPROCESS_TEMPLATE: &str = "postprocess:@@PP|%(progress.status)s|%(progress.postprocessor)s";
 pub const FILE_TEMPLATE: &str = "after_move:@@F|%(filepath)s";
 

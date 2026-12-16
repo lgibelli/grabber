@@ -1,0 +1,5 @@
+# Signed test fixtures: byte for byte, or their signatures stop matching
+# (git on Windows would otherwise check them out with CRLF line endings).
+tests/fixtures/** -text
+# Shell scripts run on macOS and Linux runners.
+*.sh text eol=lf
