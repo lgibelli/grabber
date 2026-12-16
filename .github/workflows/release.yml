@@ -1,0 +1,235 @@
+name: Release builds
+
+# A release, on a *draft* GitHub release for a person to read and publish
+# (docs/RELEASING.md): the Windows and Linux installers; the macOS app,
+# universal, Developer ID signed, notarized and stapled, in a disk image; each
+# signed as an update, and latest.json. Started by hand on the release commit:
+#
+#   gh workflow run release.yml --ref main
+#
+# scripts/release.sh, run on a Mac with the keys instead, starts it with
+# mac=false: the installers alone, which it fetches, signs and uploads with
+# its own macOS app.
+#
+# The keys are the release environment's secrets (Settings → Environments →
+# release), which only main may deploy to: a pull request's workflows, or this
+# one changed on a branch, never see them.
+#   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD   the Developer ID Application
+#                                                certificate, exported as .p12
+#   APPLE_API_KEY_B64, APPLE_API_KEY_ID,         an App Store Connect API key,
+#   APPLE_API_ISSUER                             for notarytool
+#   UPDATER_KEY, UPDATER_KEY_PASSWORD            the updater's private key (the
+#                                                file's text) and its password
+# and its variable APPLE_TEAM_ID.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mac:
+        description: The macOS app, the signatures and the draft release too (off for release.sh)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  # One cargo-packager: it packages every installer and signs the updates,
+  # and release.sh on a Mac checks it has this one too.
+  CARGO_PACKAGER_VERSION: "0.11.8"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            formats: nsis,wix
+            files: |
+              target/release/*-setup.exe
+              target/release/*.msi
+          # The oldest supported Ubuntu, so the packages run on the most
+          # systems: they link the glibc they were built with.
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            formats: deb,appimage
+            files: |
+              target/release/*.deb
+              target/release/*.AppImage
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # linuxdeploy, which makes the AppImage, is an AppImage itself: run
+      # extracted, without FUSE (APPIMAGE_EXTRACT_AND_RUN below).
+      - name: Install the Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse2 file
+
+      # The runners' Rust can be weeks old; egui needs 1.95.
+      - name: Update Rust
+        run: rustup update stable --no-self-update
+
+      # Built here each time: a release restores no cache, which other
+      # workflows could have written.
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --version "=${{ env.CARGO_PACKAGER_VERSION }}" --locked
+
+      - name: Build the app
+        run: cargo build --release --locked
+
+      # The libraries the app needs from the system, in the log. OpenSSL isn't
+      # one (Cargo.toml): its soname changes with each major version.
+      - name: Check the Linux app's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          readelf -d target/release/grabber | grep NEEDED
+          ! readelf -d target/release/grabber | grep -E 'lib(ssl|crypto)\.so'
+
+      - name: Package the installers
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: cargo packager --release --formats ${{ matrix.formats }}
+
+      - name: Keep the installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.platform }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # The macOS files, as release.sh --mac makes them: built while the
+  # installers are.
+  macos:
+    if: inputs.mac && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    environment: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Update Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --version "=${{ env.CARGO_PACKAGER_VERSION }}" --locked
+
+      - name: Import the signing identity into a throwaway keychain
+        env:
+          CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "$CERT_P12_BASE64" ] || { echo "::error::MACOS_CERT_P12_BASE64 is not set"; exit 1; }
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KCPW="$(openssl rand -base64 24)"
+          printf '%s' "$CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KCPW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KCPW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | sed s/\"//g)
+          security default-keychain -s "$KEYCHAIN"
+          rm "$RUNNER_TEMP/cert.p12"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
+      - name: Write the notary key
+        env:
+          APPLE_API_KEY_B64: ${{ secrets.APPLE_API_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          [ -n "$APPLE_API_KEY_B64" ] || { echo "::error::APPLE_API_KEY_B64 is not set"; exit 1; }
+          umask 077
+          printf '%s' "$APPLE_API_KEY_B64" | base64 --decode > "$RUNNER_TEMP/notary-key.p8"
+
+      - name: Build, sign, notarize and staple
+        env:
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/notary-key.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: scripts/release.sh --mac
+
+      - name: Keep the macOS files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-universal
+          path: target/release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove the keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary-key.p8"
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
+
+  # Every update signed with the updater's key (release.sh --sign), latest.json,
+  # and the draft release (--upload).
+  draft:
+    if: inputs.mac && github.ref == 'refs/heads/main'
+    needs: [installers, macos]
+    runs-on: macos-26
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      # The whole history: --upload checks the commit is on main.
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --version "=${{ env.CARGO_PACKAGER_VERSION }}" --locked
+
+      - name: Fetch the macOS files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-universal
+          path: target/release-files
+
+      - name: Fetch the installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: "*-x86_64"
+          path: ${{ runner.temp }}/installers
+
+      - name: Write the updater key
+        env:
+          KEY_TEXT: ${{ secrets.UPDATER_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY_TEXT" ] || { echo "::error::UPDATER_KEY is not set"; exit 1; }
+          umask 077
+          printf '%s' "$KEY_TEXT" > "$RUNNER_TEMP/updater.key"
+
+      - name: Sign the updates; latest.json
+        env:
+          UPDATER_KEY: ${{ runner.temp }}/updater.key
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_KEY_PASSWORD }}
+        run: scripts/release.sh --sign "$RUNNER_TEMP/installers"
+
+      - name: Remove the updater key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/updater.key"
+
+      - name: Put it on a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release.sh --upload

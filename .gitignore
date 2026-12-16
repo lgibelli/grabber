@@ -1,0 +1,6 @@
+/target
+# Release credentials (packaging/release.env.example): never committed.
+/packaging/release.env
+*.key
+*.p8
+*.p12

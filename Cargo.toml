@@ -1,0 +1,81 @@
+[package]
+name = "grabber"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A friendly app for downloading video and audio from YouTube and over a thousand other sites, powered by yt-dlp"
+# The updater reads latest.json from this repository's latest release, and
+# release.sh uploads there. Change it to the real repository.
+repository = "https://github.com/lgibelli/grabber"
+license = "Apache-2.0"
+
+[features]
+default = ["updater"]
+# Grabber updating itself from GitHub releases (src/updater.rs). A build for a
+# package manager or store, which updates the app itself, turns it off with
+# --no-default-features.
+updater = []
+
+[dependencies]
+arboard = "3.7.0"
+base64 = "0.23.1"
+directories = "6.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.38.1", features = ["image"] }
+image = { version = "0.25.10", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
+minisign-verify = "0.3.2"
+open = "5.4.5"
+rfd = "0.18.0"
+semver = "1.0.28"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+shlex = "2.0.1"
+# The system's TLS (SChannel, Security.framework, OpenSSL) and its trusted
+# certificates, as MagnetCut does: rustls's aws-lc doesn't cross-build for
+# Windows, and the system's certificates include a company's own.
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+# OpenSSL's soname changes with each major version, so a Linux build linked to
+# libssl.so.3 wouldn't start where there's only libssl.so.4: built in
+# statically instead (still with the system's certificates).
+[target.'cfg(target_os = "linux")'.dependencies]
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip", "vendored"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot", "eframe"] }
+
+[build-dependencies]
+# The Windows executable's icon and version information.
+winresource = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# How cargo-packager (pinned in .github/workflows/release.yml) packages the
+# app, once `cargo build --release` has built it: scripts/release.sh and the
+# release workflow pass --formats.
+[package.metadata.packager]
+product-name = "Grabber"
+# macOS keys the app's settings and permissions to it: never change it.
+identifier = "it.salamacchine.grabber"
+publisher = "Grabber"
+copyright = "Copyright © 2026 the Grabber authors. Apache License 2.0."
+category = "Video"
+homepage = "https://github.com/lgibelli/grabber"
+icons = ["packaging/icons/32x32.png", "packaging/icons/128x128.png", "packaging/icons/128x128@2x.png", "packaging/icons/512x512.png", "packaging/icons/icon.ico"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.nsis]
+# Per user, so installing and updating never ask for an administrator.
+installer-mode = "currentUser"
+installer-icon = "packaging/icons/icon.ico"
+
+[package.metadata.packager.deb]
+section = "video"

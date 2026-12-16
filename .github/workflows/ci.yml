@@ -1,0 +1,46 @@
+name: CI
+
+# Lints and tests on each system the app ships for. The tests that download
+# from the internet or render the window are #[ignore]d: run them locally with
+# `cargo test -- --include-ignored`.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Update Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup component add clippy
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      # The build a package manager or store would make: no self-updating.
+      - name: Without the updater
+        run: cargo check --locked --no-default-features
