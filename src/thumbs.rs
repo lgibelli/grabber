@@ -26,10 +26,10 @@ impl HttpLoader {
 /// Thumbnail addresses come from the sites: one could name a machine on the
 /// user's network (a router's page, a printer) for Grabber to request. So:
 /// https only, and never to a private, loopback or link-local address. That
-/// is checked where the connection is made (PublicOnly), so a name can't
-/// resolve to a public address for a check and a private one for the
-/// request; redirects are followed here, one hop at a time, to keep them on
-/// https.
+/// is checked before each request (check_target), and again where the
+/// connection is made (PublicOnly), so a name can't resolve to a public
+/// address for one check and a private one for the request. Redirects are
+/// followed here, one hop at a time, so each is checked too.
 fn fetch(uri: &str) -> Result<(Arc<[u8]>, Option<String>), String> {
     let fail = |e: &dyn std::fmt::Display| format!("Couldn't load {uri}: {e}");
     // Most sites serve their http thumbnails over https too.
@@ -38,9 +38,7 @@ fn fetch(uri: &str) -> Result<(Arc<[u8]>, Option<String>), String> {
         None => uri.to_string(),
     };
     for _ in 0..4 {
-        if !url.starts_with("https://") {
-            return Err(fail(&"not https"));
-        }
+        check_target(&url).map_err(|e| fail(&e))?;
         let mut resp = agent().get(&url).config().http_status_as_error(false).build().call().map_err(|e| fail(&e))?;
         let status = resp.status();
         if status.is_redirection() {
@@ -69,10 +67,37 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
-/// Resolves names as usual, then refuses any that has a non-public address.
-/// Two exceptions: an address written in the URL is checked the same way,
-/// and a proxy the user set up (HTTPS_PROXY…) is theirs to reach: through
-/// one, it's the proxy that looks up and reaches the site.
+/// Before a request: https, and a host that isn't, or doesn't resolve to, a
+/// non-public address. Through a proxy (HTTPS_PROXY…), Grabber's own resolver
+/// never sees the site's name, the proxy looks it up: so this is the check
+/// that counts then, as far as this machine's DNS can tell (a name only the
+/// proxy can resolve goes through). A thumbnail on the proxy's own host is
+/// refused, so PublicOnly's exception for the proxy covers only the proxy.
+fn check_target(url: &str) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let uri: ureq::http::Uri = url.parse().map_err(|_| "not a web address".to_string())?;
+    if uri.scheme_str() != Some("https") {
+        return Err("not https".into());
+    }
+    let host = uri.host().ok_or("no host")?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return if is_public(ip) { Ok(()) } else { Err(format!("{host} is on the local network")) };
+    }
+    let config = agent().config();
+    if config.proxy().is_some_and(|p| p.host().eq_ignore_ascii_case(bare)) {
+        return Err(format!("{host} is the proxy's own address"));
+    }
+    if let Ok(addrs) = (bare, uri.port_u16().unwrap_or(443)).to_socket_addrs()
+        && addrs.into_iter().any(|a| !is_public(a.ip()))
+    {
+        return Err(format!("{host} is on the local network"));
+    }
+    Ok(())
+}
+
+/// Resolves names as usual, then refuses any that has a non-public address,
+/// except the proxy the user set up, host and port, which is theirs to reach.
 /// (ureq's resolver API is "unversioned": Cargo.lock pins it.)
 #[derive(Debug, Default)]
 struct PublicOnly(ureq::unversioned::resolver::DefaultResolver);
@@ -85,12 +110,19 @@ impl ureq::unversioned::resolver::Resolver for PublicOnly {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let addrs = self.0.resolve(uri, config, timeout)?;
-        let is_proxy = config.proxy().is_some_and(|p| Some(p.host()) == uri.host());
-        if !is_proxy && addrs.iter().any(|a| !is_public(a.ip())) {
+        if !is_proxy_endpoint(config, uri) && addrs.iter().any(|a| !is_public(a.ip())) {
             return Err(ureq::Error::BadUri(format!("{} is on the local network", uri.host().unwrap_or("?"))));
         }
         Ok(addrs)
     }
+}
+
+/// The proxy the user set up, host and port: ureq resolves it with the
+/// same resolver.
+fn is_proxy_endpoint(config: &ureq::config::Config, uri: &ureq::http::Uri) -> bool {
+    config.proxy().is_some_and(|p| {
+        uri.host().is_some_and(|h| h.eq_ignore_ascii_case(p.host())) && uri.port_u16().unwrap_or(p.port()) == p.port()
+    })
 }
 
 /// Where a redirect goes: an https address, or a path on the same host.
@@ -245,6 +277,37 @@ mod tests {
             let error = fetch(url).unwrap_err();
             assert!(error.contains("local network"), "{url}: {error}");
         }
+    }
+
+    #[test]
+    fn checks_the_site_before_any_request() {
+        for url in [
+            "https://192.168.1.1/x.jpg",
+            "https://[fd00::1]/x.jpg",
+            "https://localhost/x.jpg",
+            "http://8.8.8.8/x.jpg",
+            "file:///etc/passwd",
+        ] {
+            assert!(check_target(url).is_err(), "{url}");
+        }
+        assert!(check_target("https://8.8.8.8/x.jpg").is_ok());
+    }
+
+    /// Through a proxy, the site's address is checked before the request,
+    /// since the connection-time check sees only the proxy's.
+    #[test]
+    fn checks_the_site_behind_a_proxy_too() {
+        let proxy = ureq::Proxy::new("http://127.0.0.1:3128").unwrap();
+        let config = crate::util::http_config().proxy(Some(proxy)).build();
+        let uri = |u: &str| u.parse::<ureq::http::Uri>().unwrap();
+        // The proxy itself may be local: PublicOnly lets it through...
+        assert!(is_proxy_endpoint(&config, &uri("http://127.0.0.1:3128")));
+        // ...but not another port on that host, nor without a proxy...
+        assert!(!is_proxy_endpoint(&config, &uri("https://127.0.0.1:8443")));
+        assert!(!is_proxy_endpoint(&crate::util::http_config().proxy(None).build(), &uri("http://127.0.0.1:3128")));
+        // ...and check_target refuses local sites whatever the proxy.
+        assert!(check_target("https://127.0.0.1:3128/x.jpg").is_err());
+        assert!(check_target("https://localhost/x.jpg").is_err());
     }
 
     #[test]

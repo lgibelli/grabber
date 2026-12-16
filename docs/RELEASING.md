@@ -15,7 +15,11 @@ drafts and pre-releases are invisible to it, so publishing the release is what s
 
 The feed is only a hint. An update installs only if it carries a signature made with the
 project's private key, whose public half is `packaging/updater.pub`, built into the app.
-Whoever controls the feed can't get anything else installed (`src/updater.rs`).
+Whoever controls the feed can't get anything else installed (`src/updater.rs`). Nor an older
+release passed off as new: the signature also covers the name of the file it was made for
+(minisign's trusted comment, `file:grabber_0.2.0_x64-setup.exe`), and the app installs a file
+only if that name is the one it downloaded and carries the feed's version as `_x.y.z_`. So
+keep the version in every file name, between underscores, as release.sh does.
 
 Each copy takes the kind of update it was installed from: `latest.json` has an entry per
 installer (`windows-x86_64-msi`, `linux-x86_64-deb`, …) besides the default one per system
