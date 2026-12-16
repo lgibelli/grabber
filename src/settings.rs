@@ -28,6 +28,31 @@ impl Container {
     }
 }
 
+/// Where subtitles go: a track inside the video, which players can turn on,
+/// or a file next to it, which any player, editor or TV can load.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum SubtitleOutput {
+    #[default]
+    Embedded,
+    EmbeddedAndSrt,
+    Srt,
+    Vtt,
+}
+
+impl SubtitleOutput {
+    pub const ALL: [SubtitleOutput; 4] =
+        [SubtitleOutput::Embedded, SubtitleOutput::EmbeddedAndSrt, SubtitleOutput::Srt, SubtitleOutput::Vtt];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubtitleOutput::Embedded => "Inside the video",
+            SubtitleOutput::EmbeddedAndSrt => "Inside the video and an SRT file",
+            SubtitleOutput::Srt => "SRT file (most players)",
+            SubtitleOutput::Vtt => "VTT file (web players)",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum AudioFormat {
     Best,
@@ -123,6 +148,7 @@ pub struct Settings {
     pub subtitles: bool,
     pub auto_subtitles: bool,
     pub sub_langs: String,
+    pub subtitle_output: SubtitleOutput,
     pub embed_thumbnail: bool,
     pub embed_metadata: bool,
     pub embed_chapters: bool,
@@ -164,6 +190,7 @@ impl Default for Settings {
             subtitles: false,
             auto_subtitles: false,
             sub_langs: "en.*".to_string(),
+            subtitle_output: SubtitleOutput::Embedded,
             embed_thumbnail: true,
             embed_metadata: true,
             embed_chapters: true,

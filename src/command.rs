@@ -5,7 +5,7 @@
 //!   @@PP|…  post-processing step started/finished
 //!   @@F|…   final path of a finished file
 
-use crate::settings::{Container, Mode, Settings};
+use crate::settings::{Container, Mode, Settings, SubtitleOutput};
 use crate::tools::Tools;
 
 pub const PROGRESS_TEMPLATE: &str = "download:@@P|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.playlist_index)s|%(info.n_entries)s|%(info.vcodec)s|%(info.title)j";
@@ -144,9 +144,18 @@ pub fn download_args(
                 Container::Auto => {}
             }
             if opts.subtitles {
-                push(&["--write-subs", "--sub-langs", &opts.sub_langs, "--embed-subs"]);
+                push(&["--write-subs", "--sub-langs", &opts.sub_langs]);
                 if opts.auto_subtitles {
                     push(&["--write-auto-subs"]);
+                }
+                match opts.subtitle_output {
+                    // yt-dlp keeps the files it embedded when --write-subs is
+                    // given (needed for auto-generated ones too): no-keep-subs
+                    // removes them once they're in the video.
+                    SubtitleOutput::Embedded => push(&["--embed-subs", "--compat-options", "no-keep-subs"]),
+                    SubtitleOutput::EmbeddedAndSrt => push(&["--embed-subs", "--convert-subs", "srt"]),
+                    SubtitleOutput::Srt => push(&["--convert-subs", "srt"]),
+                    SubtitleOutput::Vtt => push(&["--convert-subs", "vtt"]),
                 }
             }
             if opts.embed_chapters {
@@ -233,6 +242,31 @@ mod tests {
         // A single video from a playlist isn't put into a playlist folder.
         let o = args.iter().position(|a| a == "-o").unwrap();
         assert!(!args[o + 1].contains("playlist_index"));
+    }
+
+    #[test]
+    fn subtitles_go_where_asked() {
+        let tools = Tools::default();
+        let args = |output: SubtitleOutput| {
+            let opts = Settings { subtitles: true, subtitle_output: output, ..Settings::default() };
+            download_args("https://example.com/v", &opts, &tools, None, PlaylistChoice::Auto)
+        };
+        let embedded = args(SubtitleOutput::Embedded);
+        assert!(embedded.contains(&"--embed-subs".to_string()));
+        assert!(has_pair(&embedded, "--compat-options", "no-keep-subs"), "no files left next to the video");
+        assert!(!embedded.contains(&"--convert-subs".to_string()));
+
+        let both = args(SubtitleOutput::EmbeddedAndSrt);
+        assert!(both.contains(&"--embed-subs".to_string()) && has_pair(&both, "--convert-subs", "srt"));
+        assert!(!both.contains(&"--compat-options".to_string()), "keeps the file");
+
+        let srt = args(SubtitleOutput::Srt);
+        assert!(!srt.contains(&"--embed-subs".to_string()) && has_pair(&srt, "--convert-subs", "srt"));
+        let vtt = args(SubtitleOutput::Vtt);
+        assert!(!vtt.contains(&"--embed-subs".to_string()) && has_pair(&vtt, "--convert-subs", "vtt"));
+        for a in [embedded, both, srt, vtt] {
+            assert!(a.contains(&"--write-subs".to_string()) && has_pair(&a, "--sub-langs", "en.*"));
+        }
     }
 
     #[test]

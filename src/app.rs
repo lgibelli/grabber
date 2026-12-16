@@ -3,7 +3,7 @@
 use crate::command::{self, ExactFormat, PlaylistChoice};
 use crate::download::{Job, Snapshot, Status};
 use crate::info::{self, FormatInfo, MediaInfo};
-use crate::settings::{self, AudioFormat, Container, Mode, Settings};
+use crate::settings::{self, AudioFormat, Container, Mode, Settings, SubtitleOutput};
 use crate::tools::{self, Tools};
 use crate::updater::{self, Relaunch, Update};
 use crate::util;
@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const ACCENT: Color32 = Color32::from_rgb(0x63, 0x66, 0xf1);
+/// macOS's system blue: the default button, links, progress.
+const ACCENT: Color32 = Color32::from_rgb(0x00, 0x7a, 0xff);
 
 /// Status colours, in shades that stay readable on both themes.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -439,7 +440,7 @@ impl GrabberApp {
             ui.label(RichText::new(format!("You have version {}.", updater::current_version())).weak());
             if !update.notes.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new("What's new").strong());
+                ui.label(semibold("What's new"));
                 ScrollArea::vertical().max_height(240.0).show(ui, |ui| release_notes(ui, &update.notes));
             }
             ui.add_space(6.0);
@@ -678,7 +679,6 @@ impl GrabberApp {
                 if ui.button(label).clicked() {
                     self.show_settings = !self.show_settings;
                 }
-                egui::widgets::global_theme_preference_buttons(ui);
             });
         });
     }
@@ -742,7 +742,7 @@ impl GrabberApp {
             let mut start = false;
             let mut dismiss = false;
             card_with(ui, Some(Tone::Warn), |ui| {
-                ui.label(RichText::new(title).strong().color(tone(ui, Tone::Warn)));
+                ui.label(semibold(title).color(tone(ui, Tone::Warn)));
                 ui.label(body);
                 if !self.tool_progress(ui, task) {
                     ui.horizontal(|ui| {
@@ -777,7 +777,7 @@ impl GrabberApp {
 
     fn link_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         card(ui, |ui| {
-            ui.label(RichText::new("Paste a link").strong().size(15.0));
+            ui.label(semibold("Paste a link").size(15.0));
             let before = self.url_input.len();
             let mut changed_by_button = false;
             let mut submit = false;
@@ -850,7 +850,7 @@ impl GrabberApp {
                 let mut retry = false;
                 let settings = &mut self.settings;
                 card_with(ui, Some(Tone::Danger), |ui| {
-                    ui.label(RichText::new("Couldn't open this link").strong().color(tone(ui, Tone::Danger)));
+                    ui.label(semibold("Couldn't open this link").color(tone(ui, Tone::Danger)));
                     if let Some(hint) = util::friendly_hint(&error) {
                         ui.label(hint);
                     }
@@ -875,7 +875,7 @@ impl GrabberApp {
                             ui.add(egui::Image::new(thumb.as_str()).fit_to_exact_size(vec2(192.0, 108.0)).corner_radius(8));
                         }
                         ui.vertical(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&info.title).strong().size(16.0)).wrap());
+                            ui.add(egui::Label::new(semibold(&info.title).size(16.0)).wrap());
                             let mut meta = Vec::new();
                             if let Some(u) = &info.uploader {
                                 meta.push(u.clone());
@@ -933,14 +933,11 @@ impl GrabberApp {
         // SponsorBlock only knows YouTube.
         let show_sponsorblock = info.is_none_or(MediaInfo::is_youtube);
         card(ui, |ui| {
-            ui.label(RichText::new("What do you want?").strong().size(15.0));
-            ui.horizontal(|ui| {
-                let video = segment(ui, &mut settings.mode, Mode::Video, "🎬  Video");
-                let audio = segment(ui, &mut settings.mode, Mode::Audio, "🎵  Audio only");
-                if video || audio {
-                    *auto_audio = false;
-                }
-            });
+            ui.label(semibold("What do you want?").size(15.0));
+            let modes = [(Mode::Video, "Video"), (Mode::Audio, "Audio only")];
+            if segmented(ui, &mut settings.mode, &modes, vec2(150.0, 26.0)) {
+                *auto_audio = false;
+            }
             if *auto_audio && settings.mode == Mode::Audio {
                 ui.label(RichText::new("This link has no video, so Audio only is selected.").weak());
             }
@@ -952,7 +949,7 @@ impl GrabberApp {
                     Mode::Video => {
                         let label = ui.label("Quality");
                         let max = info.and_then(MediaInfo::max_height);
-                        egui::ComboBox::from_id_salt("quality")
+                        combo("quality")
                             .selected_text(settings::quality_label(settings.max_height))
                             .width(230.0)
                             .show_ui(ui, |ui| {
@@ -970,7 +967,7 @@ impl GrabberApp {
                             .labelled_by(label.id);
                         ui.end_row();
                         let label = ui.label("File type");
-                        egui::ComboBox::from_id_salt("container")
+                        combo("container")
                             .selected_text(settings.container.label())
                             .width(230.0)
                             .show_ui(ui, |ui| {
@@ -984,7 +981,7 @@ impl GrabberApp {
                     }
                     Mode::Audio => {
                         let label = ui.label("File type");
-                        egui::ComboBox::from_id_salt("audio_format")
+                        combo("audio_format")
                             .selected_text(settings.audio_format.label())
                             .width(230.0)
                             .show_ui(ui, |ui| {
@@ -1010,11 +1007,28 @@ impl GrabberApp {
                 }
             });
             if settings.mode == Mode::Video && settings.subtitles {
-                ui.horizontal(|ui| {
-                    ui.label("Languages");
-                    ui.add(egui::TextEdit::singleline(&mut settings.sub_langs).desired_width(120.0))
-                        .on_hover_text("Comma-separated language codes, e.g. en.*,es,fr, or 'all'");
-                    ui.checkbox(&mut settings.auto_subtitles, "include auto-generated");
+                egui::Grid::new("subtitle_options").num_columns(2).spacing(vec2(14.0, 8.0)).show(ui, |ui| {
+                    let label = ui.label("Languages");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut settings.sub_langs).desired_width(120.0))
+                            .on_hover_text("Comma-separated language codes, e.g. en.*,es,fr, or 'all'")
+                            .labelled_by(label.id);
+                        ui.checkbox(&mut settings.auto_subtitles, "include auto-generated");
+                    });
+                    ui.end_row();
+                    let label = ui.label("Save them");
+                    combo("subtitle_output")
+                        .selected_text(settings.subtitle_output.label())
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for o in SubtitleOutput::ALL {
+                                ui.selectable_value(&mut settings.subtitle_output, o, o.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Inside the video, players show them as a track you can turn on. A file next to the video works in any player, editor or TV.")
+                        .labelled_by(label.id);
+                    ui.end_row();
                 });
             }
 
@@ -1052,25 +1066,26 @@ impl GrabberApp {
         let ready = self.tools.ytdlp.is_some() && !urls.is_empty();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let label = if urls.len() > 1 { format!("⬇  Download {} links", urls.len()) } else { "⬇  Download".into() };
-            if ui.add_enabled(ready, primary_button(&label, 16.0).min_size(vec2(200.0, 42.0))).clicked() {
+            let label = if urls.len() > 1 { format!("Download {} links", urls.len()) } else { "Download".into() };
+            // Blue only when it can be pressed, like a default button.
+            let button = if ready { primary_button(&label, 15.0) } else { egui::Button::new(semibold(&label).size(15.0)) };
+            if ui.add_enabled(ready, button.min_size(vec2(170.0, 34.0))).clicked() {
                 self.enqueue_from_input();
             }
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Saving to").small().weak());
-                ui.horizontal(|ui| {
-                    ui.label(self.settings.output_dir.display().to_string());
-                    if ui.small_button("Change…").clicked() {
-                        pick_folder(&mut self.settings.output_dir);
-                    }
-                });
-            });
+            ui.add_space(12.0);
+            ui.label(RichText::new("Save to").weak());
+            let dir = &self.settings.output_dir;
+            let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let hover = format!("{}\nClick to choose another folder.", dir.display());
+            if ui.button(name).on_hover_text(hover).clicked() {
+                pick_folder(&mut self.settings.output_dir);
+            }
         });
     }
 
     fn downloads(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Downloads").strong().size(17.0));
+            ui.label(semibold("Downloads").size(17.0));
             let active = self.jobs.iter().filter(|j| j.is_running()).count();
             let waiting = self.jobs.iter().filter(|j| j.is_waiting()).count();
             if active + waiting > 0 {
@@ -1180,6 +1195,16 @@ impl GrabberApp {
         ui.checkbox(&mut self.settings.embed_chapters, "Keep chapter marks");
         ui.checkbox(&mut self.settings.watch_clipboard, "Pick up links I copy to the clipboard");
 
+        section(ui, "Appearance");
+        ui.horizontal(|ui| {
+            ui.label("Theme");
+            let mut theme = ctx.options(|o| o.theme_preference);
+            let themes = [(egui::ThemePreference::System, "Auto"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::Dark, "Dark")];
+            if segmented(ui, &mut theme, &themes, vec2(70.0, 22.0)) {
+                ctx.set_theme(theme);
+            }
+        });
+
         section(ui, "Advanced");
         ui.label(RichText::new("Extra yt-dlp options").weak());
         ui.add(
@@ -1198,7 +1223,7 @@ impl GrabberApp {
         let mut recheck = false;
         let mut task = None;
         egui::Grid::new("tools_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-            ui.label(RichText::new("yt-dlp").strong());
+            ui.label(semibold("yt-dlp"));
             ui.vertical(|ui| {
                 match (&self.tools.ytdlp, &self.tools.ytdlp_version) {
                     (Some(path), version) => {
@@ -1234,7 +1259,7 @@ impl GrabberApp {
                 ("FFmpeg", self.tools.ffmpeg.clone(), ToolTask::InstallFfmpeg, tools::can_install_ffmpeg()),
                 ("Deno", self.tools.deno.clone(), ToolTask::InstallDeno, tools::can_install_deno()),
             ] {
-                ui.label(RichText::new(name).strong());
+                ui.label(semibold(name));
                 ui.vertical(|ui| {
                     match found {
                         Some(path) => {
@@ -1404,6 +1429,18 @@ impl eframe::App for GrabberApp {
 // ---------------------------------------------------------------------------
 // Widgets
 
+const THUMB: egui::Vec2 = vec2(96.0, 54.0);
+
+/// What Finder, Explorer or the file manager is called here.
+const REVEAL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(windows) {
+    "Show in Explorer"
+} else {
+    "Show in Folder"
+};
+
+/// A download: thumbnail, title and status, and its buttons on the right.
 fn job_card(ui: &mut egui::Ui, job: &Job, settings: &mut Settings, actions: &mut Vec<JobAction>) {
     let snap = job.snapshot();
     let title = if job.title == job.url {
@@ -1412,76 +1449,25 @@ fn job_card(ui: &mut egui::Ui, job: &Job, settings: &mut Settings, actions: &mut
         job.title.clone()
     };
     card(ui, |ui| {
-        ui.horizontal(|ui| {
-            if let Some(thumb) = &job.thumbnail {
-                ui.add(egui::Image::new(thumb.as_str()).fit_to_exact_size(vec2(112.0, 63.0)).corner_radius(6));
-            }
+        ui.horizontal_top(|ui| {
+            thumbnail(ui, job.thumbnail.as_deref());
+            ui.add_space(4.0);
             ui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(&title).strong()).truncate());
-                let (line, color) = status_line(&snap);
-                let color = color.map_or(ui.visuals().weak_text_color(), |t| tone(ui, t));
-                ui.label(RichText::new(line).color(color));
-                let bar = |f: f32| egui::ProgressBar::new(f).desired_height(6.0).corner_radius(3);
-                match &snap.status {
-                    Status::Starting => {
-                        ui.add(bar(0.0).animate(true));
-                    }
-                    Status::Downloading => {
-                        ui.add(bar(snap.progress.fraction.unwrap_or(0.0)).fill(ACCENT));
-                    }
-                    Status::Processing(_) => {
-                        ui.add(bar(1.0).animate(true).fill(ACCENT));
-                    }
-                    Status::Failed(e) => {
-                        if let Some(hint) = util::friendly_hint(e) {
-                            ui.label(hint);
-                        }
-                        ui.label(RichText::new(e).small().weak());
-                        if util::needs_sign_in(e) {
-                            sign_in_row(ui, settings, ("job_sign_in", job.id));
-                        }
-                    }
-                    _ => {}
-                }
-                if snap.progress.item.is_some()
-                    && matches!(snap.status, Status::Downloading | Status::Processing(_))
-                    && let Some(t) = &snap.progress.item_title
-                {
-                    ui.label(RichText::new(t).small().weak());
-                }
-
-                ui.horizontal(|ui| {
-                    match &snap.status {
-                        Status::Queued | Status::Starting | Status::Downloading | Status::Processing(_) => {
-                            if ui.button("Cancel").clicked() {
-                                actions.push(JobAction::Cancel(job.id));
-                            }
-                        }
-                        Status::Done => {
-                            if snap.files.len() == 1 {
-                                let file = &snap.files[0];
-                                if ui.button("▶  Open").clicked() {
-                                    let _ = open::that_detached(file);
-                                }
-                                if ui.button("Show in folder").clicked() {
-                                    util::reveal(file);
-                                }
-                            } else if ui.button("Open folder").clicked() {
-                                let dir = common_parent(&snap.files).unwrap_or_else(|| settings.output_dir.clone());
-                                let _ = open::that_detached(dir);
-                            }
-                        }
-                        Status::Failed(_) | Status::Cancelled => {
-                            if ui.button("↻  Try again").clicked() {
-                                actions.push(JobAction::Retry(job.id));
-                            }
-                        }
-                    }
-                    if job.is_finished() && ui.button("Remove").clicked() {
-                        actions.push(JobAction::Remove(job.id));
-                    }
+                // As tall as the thumbnail: the buttons centred on it.
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), THUMB.y), Layout::right_to_left(Align::Center), |ui| {
+                    job_buttons(ui, job, &snap, settings, actions);
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| job_summary(ui, &title, &snap));
                 });
-
+                if let Status::Failed(e) = &snap.status {
+                    if let Some(hint) = util::friendly_hint(e) {
+                        ui.label(hint);
+                    }
+                    ui.add(egui::Label::new(RichText::new(e).small().weak()).wrap());
+                    if util::needs_sign_in(e) {
+                        sign_in_row(ui, settings, ("job_sign_in", job.id));
+                    }
+                }
                 if matches!(snap.status, Status::Failed(_)) || !snap.errors.is_empty() {
                     egui::CollapsingHeader::new("Details").id_salt(("job_log", job.id)).show(ui, |ui| {
                         let log = job.log_text();
@@ -1496,6 +1482,106 @@ fn job_card(ui: &mut egui::Ui, job: &Job, settings: &mut Settings, actions: &mut
             });
         });
     });
+}
+
+/// Title, status, and progress while it runs.
+fn job_summary(ui: &mut egui::Ui, title: &str, snap: &Snapshot) {
+    ui.spacing_mut().item_spacing.y = 5.0;
+    let running = matches!(snap.status, Status::Starting | Status::Downloading | Status::Processing(_));
+    ui.add_space(if running { 2.0 } else { 9.0 });
+    ui.add(egui::Label::new(semibold(title)).truncate());
+    let (line, color) = status_line(snap);
+    let color = color.map_or(ui.visuals().weak_text_color(), |t| tone(ui, t));
+    let status = ui.add(egui::Label::new(RichText::new(line).color(color)).truncate());
+    if let [file] = snap.files.as_slice() {
+        status.on_hover_text(file.display().to_string());
+    }
+    let bar = |f: f32| egui::ProgressBar::new(f).desired_height(4.0).corner_radius(2);
+    match &snap.status {
+        Status::Starting => {
+            ui.add(bar(0.0).animate(true));
+        }
+        Status::Downloading => {
+            ui.add(bar(snap.progress.fraction.unwrap_or(0.0)).fill(ACCENT));
+        }
+        Status::Processing(_) => {
+            ui.add(bar(1.0).animate(true).fill(ACCENT));
+        }
+        _ => {}
+    }
+    if snap.progress.item.is_some()
+        && running
+        && let Some(t) = &snap.progress.item_title
+    {
+        ui.add(egui::Label::new(RichText::new(t).small().weak()).truncate());
+    }
+}
+
+/// The card's buttons, laid out right to left: the rightmost first.
+fn job_buttons(ui: &mut egui::Ui, job: &Job, snap: &Snapshot, settings: &Settings, actions: &mut Vec<JobAction>) {
+    if job.is_finished() {
+        let remove = egui::Button::new(RichText::new("✕").size(14.0).color(ui.visuals().weak_text_color())).frame(false);
+        if ui.add(remove).on_hover_text("Remove from the list").clicked() {
+            actions.push(JobAction::Remove(job.id));
+        }
+    }
+    match &snap.status {
+        Status::Queued | Status::Starting | Status::Downloading | Status::Processing(_) => {
+            if ui.button("Cancel").clicked() {
+                actions.push(JobAction::Cancel(job.id));
+            }
+        }
+        Status::Done => match snap.files.as_slice() {
+            [file] => {
+                if ui.button(REVEAL).clicked() {
+                    util::reveal(file);
+                }
+                if ui.button("Open").clicked() {
+                    let _ = open::that_detached(file);
+                }
+            }
+            files => {
+                if ui.button("Open Folder").clicked() {
+                    let dir = common_parent(files).unwrap_or_else(|| settings.output_dir.clone());
+                    let _ = open::that_detached(dir);
+                }
+            }
+        },
+        Status::Failed(_) | Status::Cancelled => {
+            if ui.button("Try Again").clicked() {
+                actions.push(JobAction::Retry(job.id));
+            }
+        }
+    }
+}
+
+/// A thumbnail filling its box, cropped rather than letterboxed (YouTube's
+/// come 4:3 with black bars), or a placeholder while there's none.
+fn thumbnail(ui: &mut egui::Ui, url: Option<&str>) {
+    let (rect, _) = ui.allocate_exact_size(THUMB, egui::Sense::hover());
+    let texture = url.and_then(|u| match egui::Image::new(u).load_for_size(ui.ctx(), THUMB) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture),
+        _ => None,
+    });
+    match texture {
+        Some(texture) => {
+            let (have, want) = (texture.size.x / texture.size.y.max(1.0), THUMB.x / THUMB.y);
+            let uv = if have > want {
+                let w = want / have;
+                egui::Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0), egui::pos2((1.0 + w) / 2.0, 1.0))
+            } else {
+                let h = have / want;
+                egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+            };
+            egui::Image::from_texture(texture).uv(uv).corner_radius(6).paint_at(ui, rect);
+        }
+        None => {
+            let fill = if ui.visuals().dark_mode { Color32::from_gray(52) } else { Color32::from_gray(228) };
+            ui.painter().rect_filled(rect, 6, fill);
+            let color = ui.visuals().weak_text_color();
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "⬇", egui::FontId::proportional(20.0), color);
+        }
+    }
 }
 
 fn status_line(snap: &Snapshot) -> (String, Option<Tone>) {
@@ -1526,15 +1612,22 @@ fn status_line(snap: &Snapshot) -> (String, Option<Tone>) {
         }
         Status::Processing(what) => (item.map(|i| format!("{i}  ·  {what}")).unwrap_or_else(|| what.clone()), None),
         Status::Done => {
-            let saved = match snap.files.len() {
+            let mut parts = vec![match snap.files.len() {
                 0 => "Finished".to_string(),
-                1 => format!("✔ Saved  ·  {}", snap.files[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                1 => "✔ Saved".to_string(),
                 n => format!("✔ Saved {n} files"),
-            };
+            }];
+            if let [file] = snap.files.as_slice()
+                && let Some(ext) = file.extension()
+            {
+                parts.push(ext.to_string_lossy().to_uppercase());
+            }
+            parts.extend(snap.saved_bytes.filter(|b| *b > 0).map(|b| util::human_bytes(b as f64)));
             if snap.errors.is_empty() {
-                (saved, Some(Tone::Success))
+                (parts.join("  ·  "), Some(Tone::Success))
             } else {
-                (format!("{saved}  ·  {} couldn't be downloaded", snap.errors.len()), Some(Tone::Warn))
+                parts.push(format!("{} couldn't be downloaded", snap.errors.len()));
+                (parts.join("  ·  "), Some(Tone::Warn))
             }
         }
         Status::Failed(_) => ("✖ Failed".into(), Some(Tone::Danger)),
@@ -1590,16 +1683,16 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 fn card_with<R>(ui: &mut egui::Ui, accent: Option<Tone>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let dark = ui.visuals().dark_mode;
-    let fill = if dark { Color32::from_gray(34) } else { Color32::WHITE };
+    let fill = if dark { Color32::from_gray(42) } else { Color32::WHITE };
     let stroke = match accent {
         Some(t) => egui::Stroke::new(1.0, tone(ui, t)),
-        None => egui::Stroke::new(1.0, if dark { Color32::from_gray(48) } else { Color32::from_gray(222) }),
+        None => egui::Stroke::new(1.0, if dark { Color32::from_gray(56) } else { Color32::from_gray(224) }),
     };
     let inner = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
         .corner_radius(10)
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -1609,25 +1702,55 @@ fn card_with<R>(ui: &mut egui::Ui, accent: Option<Tone>, add: impl FnOnce(&mut e
     inner
 }
 
+/// The default button: system blue, white semibold text.
 fn primary_button(text: &str, size: f32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).size(size).strong().color(Color32::WHITE))
+    egui::Button::new(semibold(text).size(size).color(Color32::WHITE))
         .fill(ACCENT)
-        .corner_radius(CornerRadius::same(8))
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(CornerRadius::same(7))
 }
 
-fn segment<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, option: T, label: &str) -> bool {
-    let selected = *value == option;
-    let text = RichText::new(label).size(15.0);
-    let button = if selected {
-        egui::Button::new(text.color(Color32::WHITE)).fill(ACCENT)
-    } else {
-        egui::Button::new(text)
-    };
-    let clicked = ui.add(button.min_size(vec2(150.0, 36.0)).corner_radius(8)).clicked();
-    if clicked {
-        *value = option;
-    }
-    clicked
+/// A segmented control as on macOS: a sunken track, the chosen segment raised
+/// in it. True when the choice changed.
+fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], size: egui::Vec2) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let track = if dark { Color32::from_white_alpha(18) } else { Color32::from_black_alpha(14) };
+    let raised = if dark { Color32::from_gray(96) } else { Color32::WHITE };
+    let edge = if dark { egui::Stroke::NONE } else { egui::Stroke::new(0.5, Color32::from_black_alpha(36)) };
+    let mut changed = false;
+    egui::Frame::new().fill(track).corner_radius(8).inner_margin(Margin::same(2)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (option, label) in options {
+                let selected = *value == *option;
+                let button = egui::Button::new(*label).min_size(size).corner_radius(6);
+                let button = if selected { button.fill(raised).stroke(edge) } else { button.fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE) };
+                if ui.add(button).clicked() && !selected {
+                    *value = *option;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+/// A pop-up menu with macOS's small up-and-down chevrons, not a triangle.
+fn combo(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
+    egui::ComboBox::from_id_salt(id_salt).icon(|ui, rect, visuals, _open| {
+        let c = rect.center();
+        let (w, h, gap) = (3.5, 2.5, 1.8);
+        let stroke = egui::Stroke::new(1.4, visuals.fg_stroke.color);
+        let painter = ui.painter();
+        painter.line(vec![egui::pos2(c.x - w, c.y - gap), egui::pos2(c.x, c.y - gap - h), egui::pos2(c.x + w, c.y - gap)], stroke);
+        painter.line(vec![egui::pos2(c.x - w, c.y + gap), egui::pos2(c.x, c.y + gap + h), egui::pos2(c.x + w, c.y + gap)], stroke);
+    })
+}
+
+/// Text in the UI font's semibold weight, as the platform's apps use for
+/// titles and default buttons (setup_fonts).
+fn semibold(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).family(egui::FontFamily::Name(SEMIBOLD.into()))
 }
 
 /// The release notes: CHANGELOG.md's section for the version, so a little Markdown.
@@ -1638,7 +1761,7 @@ fn release_notes(ui: &mut egui::Ui, notes: &str) {
         if trimmed.is_empty() {
             ui.add_space(4.0);
         } else if let Some(heading) = trimmed.strip_prefix('#') {
-            ui.label(RichText::new(heading.trim_start_matches('#').trim()).strong());
+            ui.label(semibold(heading.trim_start_matches('#').trim()));
         } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
             ui.horizontal_wrapped(|ui| {
                 ui.label("•");
@@ -1671,7 +1794,7 @@ fn cookie_source_combo(ui: &mut egui::Ui, settings: &mut Settings, id_salt: impl
         _ => "no login".into(),
     };
     let mut pick_file = false;
-    let response = egui::ComboBox::from_id_salt(id_salt).selected_text(current).width(200.0).show_ui(ui, |ui| {
+    let response = combo(id_salt).selected_text(current).width(200.0).show_ui(ui, |ui| {
         if ui.selectable_label(settings.cookies_browser.is_none() && settings.cookies_file.is_empty(), "no login").clicked() {
             settings.cookies_browser = None;
             settings.cookies_file.clear();
@@ -1692,7 +1815,7 @@ fn cookie_source_combo(ui: &mut egui::Ui, settings: &mut Settings, id_salt: impl
 
 fn section(ui: &mut egui::Ui, title: &str) -> egui::Response {
     ui.add_space(14.0);
-    let heading = ui.label(RichText::new(title).strong().size(15.0));
+    let heading = ui.label(semibold(title).size(15.0));
     ui.separator();
     heading
 }
@@ -1719,35 +1842,127 @@ fn now_secs() -> u64 {
 // ---------------------------------------------------------------------------
 // Look and feel
 
+/// After the platform's apps, macOS's in particular: a light gray window,
+/// white controls with a hairline border, the system blue, 13-point text.
 fn setup_style(ctx: &egui::Context) {
-    ctx.style_mut_of(egui::Theme::Light, |style| {
-        style.visuals.extreme_bg_color = Color32::from_gray(238);
-        style.visuals.panel_fill = Color32::from_gray(246);
-    });
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = vec2(8.0, 8.0);
-        style.spacing.button_padding = vec2(12.0, 6.0);
-        style.spacing.interact_size.y = 28.0;
+        style.spacing.button_padding = vec2(12.0, 4.0);
+        style.spacing.interact_size.y = 24.0;
         for (text_style, font) in style.text_styles.iter_mut() {
             font.size = match text_style {
-                egui::TextStyle::Heading => 22.0,
-                egui::TextStyle::Small => 12.0,
-                egui::TextStyle::Monospace => 13.0,
-                _ => 14.5,
+                egui::TextStyle::Heading => 20.0,
+                egui::TextStyle::Small => 11.5,
+                egui::TextStyle::Monospace => 12.5,
+                _ => 13.5,
             };
         }
         let v = &mut style.visuals;
-        v.selection.bg_fill = ACCENT;
         v.hyperlink_color = ACCENT;
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = CornerRadius::same(6);
+            // Controls that grow under the pointer aren't a Mac thing.
+            w.expansion = 0.0;
+        }
+    });
+    ctx.style_mut_of(egui::Theme::Light, |style| {
+        let v = &mut style.visuals;
+        v.panel_fill = Color32::from_gray(238);
+        v.window_fill = Color32::from_gray(246);
+        v.extreme_bg_color = Color32::WHITE;
+        v.selection.bg_fill = Color32::from_rgb(0xb3, 0xd7, 0xff);
+        v.selection.stroke = egui::Stroke::new(2.0, ACCENT);
+        let text = Color32::from_gray(28);
+        v.widgets.noninteractive.fg_stroke.color = text;
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, Color32::from_black_alpha(22));
+        let border = egui::Stroke::new(1.0, Color32::from_black_alpha(40));
+        for (w, fill) in [
+            (&mut v.widgets.inactive, Color32::WHITE),
+            (&mut v.widgets.hovered, Color32::from_gray(250)),
+            (&mut v.widgets.open, Color32::from_gray(246)),
+            (&mut v.widgets.active, Color32::from_gray(226)),
+        ] {
+            w.weak_bg_fill = fill;
+            w.bg_fill = fill;
+            w.bg_stroke = border;
+            w.fg_stroke = egui::Stroke::new(1.0, text);
+        }
+    });
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        let v = &mut style.visuals;
+        v.panel_fill = Color32::from_gray(30);
+        v.window_fill = Color32::from_gray(40);
+        v.extreme_bg_color = Color32::from_gray(22);
+        v.selection.bg_fill = Color32::from_rgb(0x1d, 0x4e, 0x89);
+        v.selection.stroke = egui::Stroke::new(2.0, Color32::from_rgb(0x3d, 0x9b, 0xff));
+        let text = Color32::from_gray(232);
+        v.widgets.noninteractive.fg_stroke.color = text;
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, Color32::from_white_alpha(18));
+        let border = egui::Stroke::new(1.0, Color32::from_white_alpha(14));
+        for (w, fill) in [
+            (&mut v.widgets.inactive, Color32::from_gray(72)),
+            (&mut v.widgets.hovered, Color32::from_gray(80)),
+            (&mut v.widgets.open, Color32::from_gray(80)),
+            (&mut v.widgets.active, Color32::from_gray(98)),
+        ] {
+            w.weak_bg_fill = fill;
+            w.bg_fill = fill;
+            w.bg_stroke = border;
+            w.fg_stroke = egui::Stroke::new(1.0, text);
         }
     });
 }
 
-/// egui's built-in fonts only cover Latin, Greek and Cyrillic. Borrow a
-/// system font so Japanese, Chinese, Korean, … titles render instead of boxes.
+/// The family semibold() uses.
+const SEMIBOLD: &str = "semibold";
+
+/// The platform's own UI font first, so text reads as in its other apps: SF
+/// Pro on macOS (at its Text optical size, 17, not the Display default),
+/// Segoe UI on Windows; Linux keeps egui's. Then, as egui's built-in fonts only
+/// cover Latin, Greek and Cyrillic, a system font for Japanese, Chinese,
+/// Korean, … titles, instead of boxes.
 fn setup_fonts(ctx: &egui::Context) {
+    use egui::epaint::text::{FontTweak, VariationCoords};
+    // Read once and kept for the app's life: two weights share the bytes.
+    let read = |path: &str| std::fs::read(path).ok().map(|b| &*Box::leak(b.into_boxed_slice()));
+    let with = |bytes: &'static [u8], coords: VariationCoords| {
+        egui::FontData::from_static(bytes).tweak(FontTweak { coords, ..FontTweak::default() })
+    };
+    let (regular, semibold, mono) = if cfg!(target_os = "macos") {
+        let sf = read("/System/Library/Fonts/SFNS.ttf");
+        let weight = |w: f32| VariationCoords::new([(b"opsz", 17.0), (b"wght", w)]);
+        (
+            sf.map(|b| with(b, weight(400.0))),
+            sf.map(|b| with(b, weight(590.0))),
+            read("/System/Library/Fonts/SFNSMono.ttf").map(|b| with(b, VariationCoords::new([(b"wght", 400.0)]))),
+        )
+    } else if cfg!(windows) {
+        let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let font = |f: &str| read(&format!("{dir}\\Fonts\\{f}")).map(egui::FontData::from_static);
+        (font("segoeui.ttf"), font("seguisb.ttf"), font("consola.ttf"))
+    } else {
+        (None, None, None)
+    };
+
+    let mut fonts = egui::FontDefinitions::default();
+    let fallbacks = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut semibold_family = fallbacks.clone();
+    if let Some(font) = semibold {
+        fonts.font_data.insert("ui-semibold".into(), Arc::new(font));
+        semibold_family.insert(0, "ui-semibold".into());
+    } else if regular.is_some() {
+        semibold_family.insert(0, "ui".into());
+    }
+    if let Some(font) = regular {
+        fonts.font_data.insert("ui".into(), Arc::new(font));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
+    }
+    if let Some(font) = mono {
+        fonts.font_data.insert("ui-mono".into(), Arc::new(font));
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "ui-mono".into());
+    }
+    fonts.families.insert(egui::FontFamily::Name(SEMIBOLD.into()), semibold_family);
+
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
         for p in [
@@ -1776,10 +1991,9 @@ fn setup_fonts(ctx: &egui::Context) {
             candidates.push(p.into());
         }
     }
-    let mut fonts = egui::FontDefinitions::default();
     if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
         fonts.font_data.insert("system-fallback".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace, egui::FontFamily::Name(SEMIBOLD.into())] {
             fonts.families.entry(family).or_default().push("system-fallback".into());
         }
     }
@@ -1889,10 +2103,16 @@ mod ui_snapshots {
                 fake_job(3, "Conference talk: Rust in production", |s| {
                     s.status = Status::Processing("Merging video and audio…".into());
                 }),
-                fake_job(2, "Morning podcast #212", |s| {
-                    s.status = Status::Done;
-                    s.files = vec![PathBuf::from("/Users/you/Downloads/Morning podcast #212 [xyz].mp3")];
-                }),
+                {
+                    let mut job = fake_job(2, "Morning podcast #212", |s| {
+                        s.status = Status::Done;
+                        s.files = vec![PathBuf::from("/Users/you/Downloads/Morning podcast #212 [xyz].mp3")];
+                        s.saved_bytes = Some(48_300_000);
+                    });
+                    // 4:3 with black bars, as YouTube's come: the card crops them.
+                    job.thumbnail = sample_info().thumbnail;
+                    job
+                },
                 fake_job(1, "https://www.youtube.com/watch?v=blocked", |s| {
                     let e = "[youtube] blocked: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.";
                     s.errors = vec![e.into()];
@@ -1915,6 +2135,10 @@ mod ui_snapshots {
         harness.state_mut().show_settings = true;
         harness.state_mut().settings.mode = Mode::Audio;
         save(&mut harness, &dir, "3-settings-audio");
+        harness.state_mut().settings.mode = Mode::Video;
+        harness.state_mut().settings.subtitles = true;
+        save(&mut harness, &dir, "3b-subtitles");
+        harness.state_mut().settings.subtitles = false;
 
         harness.ctx.set_theme(egui::Theme::Light);
         harness.state_mut().show_settings = false;

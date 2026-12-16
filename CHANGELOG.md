@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format is based on
 
 ## Unreleased
 
+### Added
+- Subtitles can be saved inside the video, as an SRT file, as a VTT file, or both inside the video
+  and as an SRT file. Inside the video no longer leaves subtitle files next to it.
+
+### Changed
+- A look closer to the platform's own apps: its system font (SF Pro on macOS, Segoe UI on
+  Windows), white buttons with a thin border, a blue default button, a segmented Video/Audio
+  switch and pop-up menus with chevrons.
+- Downloads show their buttons on the right, and the file's type and size instead of its name.
+  Show in Finder (Explorer on Windows) and a ✕ to remove one from the list.
+- The light/dark switch moved into Settings, under Appearance.
+
+### Fixed
+- ⌘V / Ctrl+V pastes into the link box, and the Copy buttons copy. Links in the app open in the
+  browser.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

@@ -41,13 +41,21 @@ pub struct JobState {
     pub status: Status,
     pub progress: Progress,
     pub files: Vec<PathBuf>,
+    pub saved_bytes: Option<u64>,
     pub errors: Vec<String>,
     pub log: Vec<String>,
 }
 
 impl JobState {
     fn new() -> Self {
-        Self { status: Status::Queued, progress: Progress::default(), files: Vec::new(), errors: Vec::new(), log: Vec::new() }
+        Self {
+            status: Status::Queued,
+            progress: Progress::default(),
+            files: Vec::new(),
+            saved_bytes: None,
+            errors: Vec::new(),
+            log: Vec::new(),
+        }
     }
 
     fn push_log(&mut self, line: String) {
@@ -63,6 +71,8 @@ pub struct Snapshot {
     pub status: Status,
     pub progress: Progress,
     pub files: Vec<PathBuf>,
+    /// The saved files' total size, once done.
+    pub saved_bytes: Option<u64>,
     pub errors: Vec<String>,
 }
 
@@ -102,7 +112,13 @@ impl Job {
 
     pub fn snapshot(&self) -> Snapshot {
         let s = self.state.lock().unwrap();
-        Snapshot { status: s.status.clone(), progress: s.progress.clone(), files: s.files.clone(), errors: s.errors.clone() }
+        Snapshot {
+            status: s.status.clone(),
+            progress: s.progress.clone(),
+            files: s.files.clone(),
+            saved_bytes: s.saved_bytes,
+            errors: s.errors.clone(),
+        }
     }
 
     pub fn log_text(&self) -> String {
@@ -228,6 +244,7 @@ fn run(
     };
     if s.status == Status::Done {
         s.progress.fraction = Some(1.0);
+        s.saved_bytes = Some(s.files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum());
     }
     drop(s);
     ctx.request_repaint();
