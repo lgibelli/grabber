@@ -97,6 +97,20 @@ jobs:
           readelf -d target/release/grabber | grep NEEDED
           ! readelf -d target/release/grabber | grep -E 'lib(ssl|crypto)\.so'
 
+      # cargo-packager saves the AppImage launcher (AppRun) as mode 0764, and
+      # appimagetool now refuses an AppImage other users couldn't start. It
+      # skips the download if the file is already there, so put it there first,
+      # from the same address, runnable by everyone.
+      - name: Get the AppImage launcher
+        if: runner.os == 'Linux'
+        run: |
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL --retry 3 -o "$tools/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$tools/AppRun-x86_64"
+          file "$tools/AppRun-x86_64" | grep -q 'ELF 64-bit'
+
       - name: Package the installers
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1

@@ -25,8 +25,11 @@ impl HttpLoader {
 
 /// Thumbnail addresses come from the sites: one could name a machine on the
 /// user's network (a router's page, a printer) for Grabber to request. So:
-/// https only, and never a private, loopback or link-local address, checked
-/// again at each redirect, which Grabber follows itself.
+/// https only, and never to a private, loopback or link-local address. That
+/// is checked where the connection is made (PublicOnly), so a name can't
+/// resolve to a public address for a check and a private one for the
+/// request; redirects are followed here, one hop at a time, to keep them on
+/// https.
 fn fetch(uri: &str) -> Result<(Arc<[u8]>, Option<String>), String> {
     let fail = |e: &dyn std::fmt::Display| format!("Couldn't load {uri}: {e}");
     // Most sites serve their http thumbnails over https too.
@@ -35,15 +38,10 @@ fn fetch(uri: &str) -> Result<(Arc<[u8]>, Option<String>), String> {
         None => uri.to_string(),
     };
     for _ in 0..4 {
-        check_public(&url).map_err(|e| fail(&e))?;
-        let mut resp = crate::util::http()
-            .get(&url)
-            .config()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-            .call()
-            .map_err(|e| fail(&e))?;
+        if !url.starts_with("https://") {
+            return Err(fail(&"not https"));
+        }
+        let mut resp = agent().get(&url).config().http_status_as_error(false).build().call().map_err(|e| fail(&e))?;
         let status = resp.status();
         if status.is_redirection() {
             let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| fail(&"a redirect to nowhere"))?;
@@ -61,6 +59,40 @@ fn fetch(uri: &str) -> Result<(Arc<[u8]>, Option<String>), String> {
     Err(fail(&"too many redirects"))
 }
 
+/// The thumbnails' own client: Grabber's settings, no redirects followed for
+/// it, and PublicOnly resolving every address it connects to.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = crate::util::http_config().max_redirects(0).build();
+        ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::default(), PublicOnly::default())
+    })
+}
+
+/// Resolves names as usual, then refuses any that has a non-public address.
+/// Two exceptions: an address written in the URL is checked the same way,
+/// and a proxy the user set up (HTTPS_PROXY…) is theirs to reach: through
+/// one, it's the proxy that looks up and reaches the site.
+/// (ureq's resolver API is "unversioned": Cargo.lock pins it.)
+#[derive(Debug, Default)]
+struct PublicOnly(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for PublicOnly {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        let is_proxy = config.proxy().is_some_and(|p| Some(p.host()) == uri.host());
+        if !is_proxy && addrs.iter().any(|a| !is_public(a.ip())) {
+            return Err(ureq::Error::BadUri(format!("{} is on the local network", uri.host().unwrap_or("?"))));
+        }
+        Ok(addrs)
+    }
+}
+
 /// Where a redirect goes: an https address, or a path on the same host.
 fn redirect_target(from: &str, location: &str) -> Option<String> {
     if location.starts_with("https://") {
@@ -74,23 +106,10 @@ fn redirect_target(from: &str, location: &str) -> Option<String> {
     None
 }
 
-/// The URL is https, and every address its host has is a public one.
-fn check_public(url: &str) -> Result<(), String> {
-    use std::net::ToSocketAddrs;
-    let uri: ureq::http::Uri = url.parse().map_err(|_| "not a web address".to_string())?;
-    if uri.scheme_str() != Some("https") {
-        return Err("not https".into());
-    }
-    let host = uri.host().ok_or("no host")?.trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<_> = (host, uri.port_u16().unwrap_or(443)).to_socket_addrs().map_err(|e| e.to_string())?.collect();
-    if addrs.is_empty() || addrs.iter().any(|a| !is_public(a.ip())) {
-        return Err("an address on the local network".into());
-    }
-    Ok(())
-}
-
+/// An address on the public internet. For IPv6, only global unicast
+/// (2000::/3), less the ranges that are, or carry, something else.
 fn is_public(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv4Addr};
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
@@ -103,18 +122,26 @@ fn is_public(ip: std::net::IpAddr) -> bool {
                 || v4.is_multicast()
                 || a == 0
                 || a >= 240
-                || (a == 100 && (b & 0xc0) == 64)) // carrier-grade NAT, 100.64.0.0/10
+                || (a == 100 && (b & 0xc0) == 64) // carrier-grade NAT, 100.64.0.0/10
+                || (a == 192 && b == 0 && v4.octets()[2] == 0) // IETF, 192.0.0.0/24
+                || (a == 198 && (b & 0xfe) == 18)) // benchmarking, 198.18.0.0/15
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| IpAddr::V4(Ipv4Addr::from(((hi as u32) << 16) | lo as u32));
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public(IpAddr::V4(v4));
+                return is_public(IpAddr::V4(v4)); // ::ffff:a.b.c.d
             }
-            let first = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00 // unique local, fc00::/7
-                || (first & 0xffc0) == 0xfe80) // link-local, fe80::/10
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public(embedded(s[6], s[7])); // NAT64, 64:ff9b::/96
+            }
+            if s[0] == 0x2002 {
+                return is_public(embedded(s[1], s[2])); // 6to4, 2002::/16
+            }
+            (s[0] & 0xe000) == 0x2000 // global unicast, 2000::/3
+                && !(s[0] == 0x2001 && s[1] == 0) // Teredo, 2001::/32
+                && !(s[0] == 0x2001 && s[1] == 0x0db8) // documentation, 2001:db8::/32
+                && !(s[0] == 0x2001 && s[1] < 0x0200 && s[1] != 0) // IETF protocols, 2001::/23
         }
     }
 }
@@ -197,25 +224,27 @@ mod tests {
     }
 
     #[test]
-    fn never_asks_the_local_network() {
-        for url in [
-            "https://127.0.0.1/x.jpg",
-            "https://localhost/x.jpg",
-            "https://192.168.1.1/admin",
-            "https://10.0.0.5/x.jpg",
-            "https://172.16.3.4/x.jpg",
-            "https://169.254.169.254/latest/meta-data",
-            "https://100.64.1.1/x.jpg",
-            "https://[::1]/x.jpg",
-            "https://[fe80::1]/x.jpg",
-            "https://[fd00::1]/x.jpg",
-            "https://[::ffff:192.168.1.1]/x.jpg",
-            "http://8.8.8.8/x.jpg",
+    fn only_public_addresses() {
+        for ip in [
+            "127.0.0.1", "10.0.0.5", "172.16.3.4", "192.168.1.1", "169.254.169.254", "100.64.1.1", "0.0.0.0",
+            "255.255.255.255", "224.0.0.1", "192.0.0.8", "198.18.0.1",
+            "::1", "::", "fe80::1", "fd00::1", "fec0::1", "ff02::1",
+            "::ffff:192.168.1.1", "::192.168.1.1", "64:ff9b::a00:1", "2002:c0a8:101::1",
+            "2001:0:4136:e378::1", "2001:db8::1",
         ] {
-            assert!(check_public(url).is_err(), "{url}");
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
-        assert!(check_public("https://8.8.8.8/x.jpg").is_ok());
-        assert!(fetch("http://127.0.0.1/x.jpg").is_err(), "upgraded to https, still refused");
+        for ip in ["8.8.8.8", "142.250.180.14", "2a00:1450:4002:800::200e", "64:ff9b::808:808", "2002:808:808::1"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn never_asks_the_local_network() {
+        for url in ["https://127.0.0.1/x.jpg", "https://localhost/x.jpg", "https://[::1]/x.jpg", "http://127.0.0.1/x.jpg"] {
+            let error = fetch(url).unwrap_err();
+            assert!(error.contains("local network"), "{url}: {error}");
+        }
     }
 
     #[test]

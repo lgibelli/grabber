@@ -135,14 +135,15 @@ pub fn needs_sign_in(error: &str) -> bool {
 /// The HTTP client: the system's TLS and trusted certificates (Cargo.toml).
 pub fn http() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-        ureq::Agent::config_builder()
-            .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
-            .user_agent(concat!("Grabber/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into()
-    })
+    AGENT.get_or_init(|| http_config().build().into())
+}
+
+/// The settings every HTTP client of Grabber's starts from.
+pub fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    ureq::Agent::config_builder()
+        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
+        .user_agent(concat!("Grabber/", env!("CARGO_PKG_VERSION")))
 }
 
 /// Settings every child process gets: UTF-8 output, and no console window

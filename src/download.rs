@@ -3,7 +3,7 @@
 use crate::util;
 use eframe::egui;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -244,16 +244,18 @@ fn field<T: std::str::FromStr>(s: &str) -> Option<T> {
 
 /// A file yt-dlp reports having saved. Its output also carries what sites
 /// send (titles, messages), which could fake a report: only a regular file
-/// inside the download folder counts, and a network path (\\server\share) isn't
-/// even looked at unless the download folder is one.
+/// inside the download folder counts. That's decided on the text first, so a
+/// forged path never reaches the file system: on Windows, just looking at
+/// \\server\share\x connects to that server and offers it the user's login.
+/// yt-dlp reports paths starting with the folder Grabber gave it (-P).
 fn is_saved_file(output_dir: &Path, path: &Path) -> bool {
-    let is_network = |p: &Path| {
-        let s = p.to_string_lossy();
-        s.starts_with("\\\\") || s.starts_with("//")
-    };
-    if is_network(path) && !is_network(output_dir) {
+    let inside_by_name = output_dir.is_absolute()
+        && path.starts_with(output_dir)
+        && !path.components().any(|c| matches!(c, Component::ParentDir));
+    if !inside_by_name {
         return false;
     }
+    // Then as the file system sees it, links followed: still inside, a file.
     match (output_dir.canonicalize(), path.canonicalize()) {
         (Ok(dir), Ok(file)) => file.starts_with(dir) && file.is_file(),
         _ => false,
@@ -388,8 +390,13 @@ mod tests {
             format!("@@F|{}", outside.display()),
             format!("@@F|{}", dir.join("missing.mp4").display()),
             format!("@@F|{}", dir.join("../").join(outside.file_name().unwrap()).display()),
+            format!("@@F|{}", dir.join("sub/../..").join(outside.file_name().unwrap()).display()),
             "@@F|\\\\attacker.example\\share\\run.exe".to_string(),
             "@@F|//attacker.example/share/run.exe".to_string(),
+            r"@@F|\/attacker.example/share/run.exe".to_string(),
+            r"@@F|/\attacker.example\share\run.exe".to_string(),
+            r"@@F|\\?\UNC\attacker.example\share\run.exe".to_string(),
+            "@@F|relative/run.exe".to_string(),
         ] {
             handle_line(&mut s, &forged, &dir);
         }
