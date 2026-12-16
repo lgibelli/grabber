@@ -7,6 +7,23 @@ paste a link, pick Video or Audio, press Download.
 Grabber is a window around [yt-dlp](https://github.com/yt-dlp/yt-dlp), which does the actual
 downloading. Everything yt-dlp can download, Grabber can, and it gets better as yt-dlp does.
 
+## Download
+
+- **macOS** 11 or later, Apple silicon or Intel:
+  [Grabber.dmg](https://github.com/lgibelli/grabber/releases/latest/download/Grabber.dmg)
+- **Windows**, 64-bit:
+  [Grabber_x64-setup.exe](https://github.com/lgibelli/grabber/releases/latest/download/Grabber_x64-setup.exe),
+  which installs for you alone, without asking for an administrator. The installer isn't signed
+  for Windows yet, so SmartScreen may stop it: click More info, then Run anyway.
+- **Linux**, x86_64:
+  [Grabber_x86_64.AppImage](https://github.com/lgibelli/grabber/releases/latest/download/Grabber_x86_64.AppImage);
+  make it executable and run it. If it complains that `libfuse.so.2` is missing, install
+  `libfuse2` (`libfuse2t64` on Ubuntu 24.04 and later).
+
+The [releases page](https://github.com/lgibelli/grabber/releases/latest) also has an `.msi` for
+Windows and a `.deb` for Debian and Ubuntu. Grabber updates itself: it checks once a day, which
+you can turn off in Settings.
+
 ## What it does
 
 - Looks a link up before downloading: title, thumbnail, length, the site, and a playlist's items
