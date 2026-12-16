@@ -3,18 +3,15 @@
 //!
 //!     cargo run --release --example make_icon
 //!
-//! A rounded indigo square (inset, as macOS icons are) with a white arrow
-//! dropping into a tray. Drawn from shapes, so it's sharp at any size.
+//! A play button cut out of a download arrow, over a second arrowhead.
 
 use image::codecs::ico::{IcoEncoder, IcoFrame};
-use image::imageops::{FilterType, resize};
-use image::{ExtendedColorType, Rgba, RgbaImage};
+use image::imageops::{FilterType, fast_blur, resize};
+use image::{ExtendedColorType, GrayImage, Luma, Rgba, RgbaImage};
 use std::fs::{self, File};
 use std::path::Path;
 
 const SIZE: u32 = 1024;
-/// Samples per pixel along each axis, for smooth edges.
-const SAMPLES: u32 = 4;
 
 fn main() {
     let icon = draw();
@@ -38,70 +35,111 @@ fn main() {
     println!("Wrote the icons to {}", dir.display());
 }
 
+type Color = [f32; 3];
+const WHITE: Color = [255.0; 3];
+const SHADOW: Color = [5., 9., 13.];
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
+}
+
+// Distances in the 1024 px master are negative inside a shape. Fade over
+// the pixel straddling its outline to antialias the edge.
+fn coverage(distance: f32) -> f32 {
+    (0.5 - distance).clamp(0.0, 1.0)
+}
+
+// An 824 px tile with slightly squared-off corners. The origin is at the
+// top centre of the canvas for all the artwork.
+fn tile(x: f32, y: f32) -> f32 {
+    let u = (x.abs() - 150.0).max(0.0);
+    let v = ((y - 512.0).abs() - 150.0).max(0.0);
+    (u.powf(2.5) + v.powf(2.5)).powf(0.4) - 262.0
+}
+
+// Downward triangle with a base from (-w, 0) to (w, 0) and tip at (0, h).
+// Mirror the left half, project onto the right edge, then round the corners
+// by expanding the outline by radius.
+fn triangle(x: f32, y: f32, w: f32, h: f32, radius: f32) -> f32 {
+    let x = x.abs();
+    let t = (((w - x) * w + y * h) / (w * w + h * h)).clamp(0.0, 1.0);
+    let side = (x - w + w * t).hypot(y - h * t);
+    let distance = if y < 0.0 && x < w {
+        -y
+    } else if y >= 0.0 && x * h + y * w < w * h {
+        -y.min(side)
+    } else {
+        side
+    };
+    distance - radius
+}
+
+fn arrow(x: f32, y: f32) -> f32 {
+    let u = (x.abs() - 90.0).max(0.0);
+    let v = (302.0 - y).max(0.0);
+    let stem = (u.hypot(v) - 72.0).max(y - 515.0);
+    let head = triangle(x, y - 502.0, 236.0, 195.0, 40.0);
+    // Swap axes for the right-facing play cutout.
+    let play = triangle(y - 430.0, x + 56.0, 85.0, 147.0, 21.0);
+    stem.min(head).max(-play)
+}
+
+fn lower_head(x: f32, y: f32) -> f32 {
+    triangle(x, y - 600.0, 226.0, 188.0, 36.0)
+}
+
+fn glow(distance: f32, width: f32) -> f32 {
+    (-(distance / width).powi(2)).exp()
+}
+
+fn background(x: f32, y: f32, edge: f32) -> Color {
+    let base = mix([54., 62., 73.], [16., 19., 26.], (y - 100.) / 824.);
+    let highlight = glow((x + 260.).hypot(y - 46.), 370.);
+    let tint = glow((x - 380.).hypot(y - 949.), 465.);
+    let mut color = mix(base, [113., 121., 130.], 0.7 * highlight);
+    color = mix(color, [34., 39., 50.], 0.72 * tint);
+    // Narrow highlight along the rim, strongest at the top.
+    color = mix(color, SHADOW, 0.15 * glow(edge, 12.));
+    mix(color, WHITE, (0.75 - y / 1450.) * glow(edge, 6.))
+}
+
+fn shadow(shape: fn(f32, f32) -> f32, offset: f32, blur: f32) -> GrayImage {
+    let mask = GrayImage::from_fn(SIZE, SIZE, |i, j| {
+        let d = shape(i as f32 - 511.5, j as f32 + 0.5 - offset);
+        Luma([(coverage(d) * 255.).round() as u8])
+    });
+    fast_blur(&mask, blur)
+}
+
 fn draw() -> RgbaImage {
-    let mut img = RgbaImage::new(SIZE, SIZE);
-    let top = [0x81, 0x8C, 0xF8];
-    let bottom = [0x4F, 0x46, 0xE5];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (mut tile, mut glyph) = (0.0f32, 0.0f32);
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let u = (x as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / SIZE as f32;
-                    let v = (y as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / SIZE as f32;
-                    if in_tile(u, v) {
-                        tile += 1.0;
-                        if in_glyph(u, v) {
-                            glyph += 1.0;
-                        }
-                    }
-                }
-            }
-            let n = (SAMPLES * SAMPLES) as f32;
-            let (tile, glyph) = (tile / n, glyph / n);
-            if tile == 0.0 {
-                continue;
-            }
-            let t = y as f32 / SIZE as f32;
-            let bg: Vec<f32> = (0..3).map(|i| top[i] as f32 + (bottom[i] as f32 - top[i] as f32) * t).collect();
-            // White glyph over the gradient, by the share of samples it covers.
-            let mix = if tile > 0.0 { glyph / tile } else { 0.0 };
-            let c = |i: usize| (bg[i] + (255.0 - bg[i]) * mix).round() as u8;
-            img.put_pixel(x, y, Rgba([c(0), c(1), c(2), (tile * 255.0).round() as u8]));
+    let lower_shadow = shadow(lower_head, 22., 22.);
+    let arrow_shadow = shadow(arrow, 24., 20.);
+    let contact = shadow(arrow, 7., 5.);
+    RgbaImage::from_fn(SIZE, SIZE, |i, j| {
+        let x = i as f32 - 511.5;
+        let y = j as f32 + 0.5;
+        let edge = tile(x, y);
+        let shade = |mask: &GrayImage| mask[(i, j)][0] as f32 / 255.;
+
+        let mut color = background(x, y, edge);
+        color = mix(color, SHADOW, 0.56 * shade(&lower_shadow));
+        let accent = mix([0., 205., 161.], [119., 255., 206.], (y - 565.) / 235.);
+        color = mix(color, accent, coverage(lower_head(x, y)));
+
+        color = mix(color, SHADOW, 0.55 * shade(&arrow_shadow));
+        color = mix(color, SHADOW, 0.22 * shade(&contact));
+        let face = mix(WHITE, [225., 236., 235.], (y - 422.) / 320.);
+        let bevel = mix(face, [163., 190., 188.], 0.7 * coverage(-arrow(x, y + 7.)));
+        color = mix(color, bevel, coverage(arrow(x, y)));
+
+        // Composite the tile over its shadow, keeping the outer margin transparent.
+        let alpha = coverage(edge);
+        let drop = 0.16 * glow(tile(x, y - 13.).max(0.), 24.);
+        let opacity = alpha + (1.0 - alpha) * drop;
+        if opacity < 0.5 / 255. {
+            return Rgba([0; 4]);
         }
-    }
-    img
-}
-
-/// The rounded square: 824 of 1024, as Apple's icon grid has it.
-fn in_tile(u: f32, v: f32) -> bool {
-    rounded_rect(u, v, 0.0977, 0.0977, 0.9023, 0.9023, 0.18)
-}
-
-fn in_glyph(u: f32, v: f32) -> bool {
-    // The arrow's shaft and head.
-    let shaft = rounded_rect(u, v, 0.445, 0.25, 0.555, 0.56, 0.03);
-    let head = in_triangle(u, v, (0.30, 0.47), (0.70, 0.47), (0.50, 0.66));
-    // The tray: a bar with raised ends.
-    let tray = rounded_rect(u, v, 0.28, 0.70, 0.72, 0.76, 0.03)
-        || rounded_rect(u, v, 0.28, 0.61, 0.34, 0.76, 0.03)
-        || rounded_rect(u, v, 0.66, 0.61, 0.72, 0.76, 0.03);
-    shaft || head || tray
-}
-
-fn rounded_rect(u: f32, v: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
-    if u < x0 || u > x1 || v < y0 || v > y1 {
-        return false;
-    }
-    let cx = u.clamp(x0 + r, x1 - r);
-    let cy = v.clamp(y0 + r, y1 - r);
-    (u - cx).powi(2) + (v - cy).powi(2) <= r * r
-}
-
-fn in_triangle(u: f32, v: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
-    let side = |p: (f32, f32), q: (f32, f32)| (q.0 - p.0) * (v - p.1) - (q.1 - p.1) * (u - p.0);
-    let (d1, d2, d3) = (side(a, b), side(b, c), side(c, a));
-    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(neg && pos)
+        let [r, g, b] = mix([7., 10., 18.], color, alpha / opacity).map(|c| c.round() as u8);
+        Rgba([r, g, b, (opacity * 255.).round() as u8])
+    })
 }

@@ -666,7 +666,7 @@ impl GrabberApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("⬇").size(22.0).color(ACCENT).strong());
+            ui.add(egui::Image::new(egui::include_image!("../packaging/icons/128x128.png")).fit_to_exact_size(vec2(28.0, 28.0)));
             ui.label(RichText::new("Grabber").size(20.0).strong());
             let sub = match (&self.tools.ytdlp_version, self.tools_checked) {
                 (Some(v), _) => format!("powered by yt-dlp {v}"),
