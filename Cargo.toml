@@ -64,6 +64,12 @@ product-name = "Grabber"
 # macOS keys the app's settings and permissions to it: never change it.
 identifier = "it.salamacchine.grabber"
 publisher = "Grabber"
+# The .deb's Maintainer: dpkg warns when it's empty.
+authors = ["The Grabber authors"]
+long-description = """
+Paste a link from YouTube or any of the sites yt-dlp supports, pick video or audio and \
+a quality, and download. Grabber fetches yt-dlp and keeps it up to date, and updates \
+itself."""
 copyright = "Copyright © 2026 the Grabber authors. Apache License 2.0."
 category = "Video"
 homepage = "https://github.com/lgibelli/grabber"
