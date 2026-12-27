@@ -1,4 +1,6 @@
-# Grabber
+<p align="center"><img src="docs/images/icon.png" width="128" alt="Grabber icon"></p>
+
+<h1 align="center">Grabber</h1>
 
 A friendly app for Windows, macOS and Linux that downloads video and audio from YouTube and
 [over a thousand other sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md):
